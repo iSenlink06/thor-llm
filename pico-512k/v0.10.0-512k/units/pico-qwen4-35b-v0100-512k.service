@@ -1,0 +1,35 @@
+[Unit]
+Description=pico-qwen4 v0.10.0-512k (CUDA 13.5.1 + FP8 DFlash2-Agent + 27L ViT, 2x512K, 46G pool) 0.0.0.0:8080
+After=network-online.target nv_init.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PICO_MODEL_DIR=/data/models/qwen4-35b-nvfp4
+Environment=PICO_DFLASH2_DIR=/opt/pico-qwen4-v0.10.0-512k/dflash2-agent
+# Optional LoRA directory:
+# Environment=PICO_LORA_DIR=/data/models/lora/custom-lora
+Environment=PICO_DENSE_DTYPE=fp8
+Environment=PICO_KV_DTYPE=fp8
+Environment=PICO_MAX_SLOTS=2
+Environment=PICO_MAX_CONTEXT=524288
+Environment=PICO_ALIAS=qwen4-35b
+Environment=PICO_HOST=0.0.0.0
+Environment=PICO_PORT=8080
+Environment=PICO_WEB_DIR=/opt/pico-qwen4-v0.10.0-512k/web
+Environment=PICO_DEFAULT_TEMPERATURE=0.3
+Environment=PICO_DEFAULT_EFFORT=high
+Environment=PICO_DEFAULT_PRESENCE_PENALTY=0.0
+Environment=PICO_HUGEPAGES=23552
+# CRITICAL on DRIVE OS 6.1.119-rt45: keep PICO_HC4_L2_PIN=0 (default 5 causes ~59% prefill drop)
+Environment=PICO_HC4_L2_PIN=0
+Environment=PICO_KV_RAM_CACHE_GB=6
+ExecStartPre=+/opt/pico-qwen4-v0.10.0-512k/prestart-thor.sh
+ExecStart=/opt/pico-qwen4-v0.10.0-512k/serve-qwen4.sh
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

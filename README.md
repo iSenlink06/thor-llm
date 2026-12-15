@@ -5,6 +5,8 @@
 > （预构建引擎二进制 + Web UI + 部署脚本，sha256 `10f638da…`，引擎件与生产现役逐字节一致）。
 > 现役生产部署与后续演进见 **[thor-cu13](https://github.com/iSenlink06/thor-cu13)**。
 > 本仓内容（部署档案、历史线记录、License）保持原样可供查阅与下载。
+>
+> **2026-12-15 增量**：`pico-512k/v0.10.0-512k/` 新增上游 v0.10.0 + 512K 补丁完整包（二进制 + 源码 tar + 部署文档 + 基准报告），sha256 `1bfb656d…`。
 
 ---
 
@@ -19,8 +21,9 @@
 
 | 你想要 | 去哪 |
 |---|---|
-| **下载预构建引擎 + Web UI + 部署脚本** | **[Release `v0.9.0-512k-cu1351-thor`](https://github.com/iSenlink06/thor-llm/releases/tag/v0.9.0-512k-cu1351-thor)**（`pico-v090-512k-cu1351-engine-web-scripts.tar.gz`，34.3 MB，内含 `build/pico-qwen4.512k` sha256 `30277a9a…` 与生产现役件逐字节一致） |
-| 看现役部署怎么装的（组件/环境变量/踩坑） | [`DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md`](DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md)（含 512K 内核补丁 3 行 diff 与 `PICO_HC4_L2_PIN=0` 根因） |
+| **下载预构建引擎 + Web UI + 部署脚本** | **[Release `v0.10.0-512k-cu1351-thor`](https://github.com/iSenlink06/thor-llm/releases/tag/v0.10.0-512k-cu1351-thor)**（`pico-v0100-512k-cu1351-engine-web-scripts.tar.gz`，内含 `bin/pico-qwen4.512k` sha256 `1bfb656d…`，上游 v0.10.0 + 512K qsa.cu 3 行补丁 + DFlash2-Agent 草稿器） |
+| 看 v0.10.0-512k 部署与基准 | [`pico-512k/v0.10.0-512k/`](pico-512k/v0.10.0-512k/)（DEPLOY.md + BENCHMARKS_AND_L2_PIN_ANALYSIS.md + 512K 补丁 diff + 完整源码 tar） |
+| 看 v0.9.0-512k 部署怎么装的（组件/环境变量/踩坑） | [`DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md`](DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md)（含 512K 内核补丁 3 行 diff 与 `PICO_HC4_L2_PIN=0` 根因） |
 | 看现役实测速度 | [现役实测数据](#现役实测数据2026-12-15-上线验收) |
 | 查哪些东西不随仓发布、去哪取 | [`NOT-REDISTRIBUTED.md`](NOT-REDISTRIBUTED.md) |
 | 了解历史线（v0.6.0 + CU13.5U1、v0.2.1 三进程多模态扩展） | [历史线](#历史线) |
@@ -28,7 +31,56 @@
 
 ---
 
-## 现役形态（v0.9.0-512k + CUDA 13.5.1，2026-12-15 上线验收）
+## 现役形态（v0.10.0-512k + CUDA 13.5.1 + DFlash2-Agent，2026-12-15）
+
+| 维度 | 现役配置 |
+|---|---|
+| 引擎 | `pico-qwen4 v0.10.0-512k` 单原生 C++20 二进制（HTTP/SSE + 内置 Web 测速/基准 UI，零 Python；sha256 `1bfb656d…`） |
+| 视觉 | 引擎内置 27L BF16 ViT（`ldd` 零 nvinfer / TensorRT） |
+| 投机 | **DFlash2-Agent**（`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`，754 MB，零额外 VRAM）+ P1 5 档动态词表 + P2 后缀自动机 + P3 动态树宽 |
+| CUDA 底座 | CUDA 13.5.1 自包含 bundle：cudart 13.5.76 / cuBLAS(Lt) 13.11 / compat 620.81 |
+| 并发 | **2 slots × 524,288 ctx**，`:8080` |
+| 必设参数 | **`PICO_HC4_L2_PIN=0`**（默认 `5` 的 18 MiB Persisting L2 Cache 与 compat 620.81 冲突，会把 Prefill 腰斩 ~58–59%）；**`PICO_KV_RAM_CACHE_GB=6`**（保留完整 6 GiB L2 RAM 前缀缓存） |
+
+### v0.10.0-512k 实测数据（2026-12-15，sm_110a · 46 GiB 大页）
+
+**升级对照（v0.9.0-512k → v0.10.0-512k + DFlash2-Agent + P1–P3）**：
+
+| 档位 | v0.9.0-512k | **v0.10.0-512k（现役）** | 变化 |
+|---|---|---|---|
+| 4K code 1-slot（T=0, non-think） | 249.9 tok/s（AL 6.92） | **308.2–310.6 tok/s**（AL **8.83**） | **+23.3%~+24.3%** |
+| 4K code 2-slot（T=0, non-think） | 374.3 agg / 190.5/slot | **397.8–401.2 agg** / 210.2–212.0/slot（AL **7.21**） | **+6.3%~+7.2%** |
+| ~300K 1-slot（code, T=0） | 238.4（AL 7.11） | **262.9**（AL **8.53**） | **+10.3%** |
+| Pi Agent 2-slot（effort=low） | — | **266.7 agg tok/s**（2/2 ok, max TTFT 102ms） | New |
+| Cold Prefill 8K/32K/128K/256K | 8,446/8,753/8,145/7,783 | 8,144/8,757/8,169/7,832 tok/s | Parity |
+| 近满窗捞针（500,574 tok） | 6,485.0 tok/s PASS | **6,351.4 tok/s**（TTFT=78.8s）PASS | 100% PASS |
+
+**正确性自检**：Host `test_spec_tree` 3/3、`test_antiloop` 38/38；On-device `--test-kernels` 79/79、`--test-parity` 100% BIT-EXACT（含 26 层 rank-2 LoRA）。
+
+> 口径说明：对照基线为 v0.9.0-512k（12-15 上线验收）；误用默认参数（`PICO_HC4_L2_PIN=5`）Prefill 会腰斩 ~58–59%——生产必设 `0`。
+> 完整 A/B 基准与 L2_PIN 根因分析见 [`pico-512k/v0.10.0-512k/docs/BENCHMARKS_AND_L2_PIN_ANALYSIS.md`](pico-512k/v0.10.0-512k/docs/BENCHMARKS_AND_L2_PIN_ANALYSIS.md)。
+
+### 快速开始（v0.10.0-512k 线）
+
+```bash
+# 1) 取包（本仓子目录或 Release 资产）
+cd pico-512k/v0.10.0-512k
+sha256sum -c SHA256SUMS.txt   # 41 件全过
+
+# 2) CUDA 13 运行库（自包含；或走上游 setup 脚本按 sha256 自取）
+bash scripts/setup_cuda13_thor.sh        # 支持 --offline-dir 离线安装
+
+# 3) 权重就位（HF 开源，Apache-2.0）：
+#    主模型  https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+#    草稿器  https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent
+#    在 .service / serve 脚本里设 PICO_MODEL_DIR / PICO_DFLASH2_DIR
+
+# 4) 启动（务必带 PICO_HC4_L2_PIN=0 与 PICO_KV_RAM_CACHE_GB=6）并验收
+PICO_HC4_L2_PIN=0 PICO_KV_RAM_CACHE_GB=6 ./scripts/serve-qwen4.sh
+curl -s localhost:8080/health   # {"status":"ok","model":"qwen4-35b"}
+```
+
+### 历史现役形态（v0.9.0-512k + CUDA 13.5.1，2026-12-15 上线验收）
 
 | 维度 | 现役配置 |
 |---|---|
@@ -39,7 +91,7 @@
 | 并发 | **2 slots × 524,288 ctx**，`:8080` |
 | 必设参数 | **`PICO_HC4_L2_PIN=0`**（默认 `5` 的 18 MiB Persisting L2 Cache 与 compat 620.81 冲突，会把 Prefill 腰斩）；**`PICO_KV_RAM_CACHE_GB=6`**（保留完整 6 GiB L2 RAM 前缀缓存） |
 
-### 现役实测数据（2026-12-15 上线验收，Thor05 · sm_110a · 46 GiB 大页 · GPU 锁频 1.53 GHz）
+### 现役实测数据（2026-12-15 上线验收，sm_110a · 46 GiB 大页 · GPU 锁频 1.53 GHz）
 
 **升级对照（v0.6.0 基线 → v0.9.0-512k + CUDA 13.5.1 + `PICO_HC4_L2_PIN=0`）**：
 
@@ -106,7 +158,17 @@ curl -s localhost:8080/health   # {"status":"ok","model":"qwen4-35b"}
 ├── src/                      # 完整源码：上游 pico-src/ + 自研 vision worker + server.py
 ├── patches/                  # pico-v090-512k-qsa.patch（512K 内核补丁）+ 历史线 patch
 ├── scripts/                  # thor05-qwen4-35b-v090-cu1351.service + 启动/验收脚本
-├── DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md  # ★ 当前最新部署线（v0.9.0-512k + CUDA 13.5.1）
+├── v0.10.0-512k/             # ★ v0.10.0-512k 完整包（二进制+源码tar+部署文档+基准+Web UI）
+│   ├── bin/pico-qwen4.512k   #   预构建 sm_110a 二进制（sha256 1bfb656d…）
+│   ├── source/               #   完整补丁源码 tar.gz
+│   ├── docs/                 #   BENCHMARKS_AND_L2_PIN_ANALYSIS.md + build log + 上游文档
+│   ├── scripts/              #   serve/ensure_hugepages/prestart/install_service/setup_cuda13/thor_bench
+│   ├── units/                #   systemd service 模板（已脱敏）
+│   ├── web/                  #   内置 Web UI + Pi Agent 基准面板
+│   ├── DEPLOY.md             #   部署指南（组件/参数/红线/验收）
+│   ├── PROVENANCE.md         #   上游溯源 + 512K 补丁 diff + SHA256 台账
+│   └── SHA256SUMS.txt        #   41 件全量校验
+├── DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md  # v0.9.0-512k 部署档案
 ├── DEPLOY-RECORD-PICO-V060-CU135U1-20261210.md      # 历史线部署档案（v0.6.0 + CU13.5U1）
 ├── DEPLOY-RECORD-PICO-MM-V021-20261207.md           # 历史线部署档案（v0.2.1 三进程）
 ├── PICO-MULTIMODAL-COMPARISON-20261208.md           # 上游渊源链与社区 PR 逐项对比
@@ -125,7 +187,8 @@ curl -s localhost:8080/health   # {"status":"ok","model":"qwen4-35b"}
 
 ## 致谢与上游
 
-- [`tu95/pico-thor-qwen4`](https://github.com/tu95/pico-thor-qwen4) — Thor 上的纯 CUDA C++/PTX 推理引擎（本仓基线，现役 v0.9.0-512k）。其上游渊源：[`blaesus/dsgx10`](https://github.com/blaesus/dsgx10) → [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)（纯 CUDA 零框架范式源头）→ `tu95/pico-thor-qwen4`（Thor `sm_110a` 定制）；与社区原生 ViT 方案 PR [`tu95/pico-thor-qwen4#2`](https://github.com/tu95/pico-thor-qwen4/pull/2) 的逐项对比见 [`PICO-MULTIMODAL-COMPARISON-20261208.md`](PICO-MULTIMODAL-COMPARISON-20261208.md)。
+- [`tu95/pico-thor-qwen4`](https://github.com/tu95/pico-thor-qwen4) — Thor 上的纯 CUDA C++/PTX 推理引擎（本仓基线，现役 v0.10.0-512k）。其上游渊源：[`blaesus/dsgx10`](https://github.com/blaesus/dsgx10) → [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)（纯 CUDA 零框架范式源头）→ `tu95/pico-thor-qwen4`（Thor `sm_110a` 定制）；与社区原生 ViT 方案 PR [`tu95/pico-thor-qwen4#2`](https://github.com/tu95/pico-thor-qwen4/pull/2) 的逐项对比见 [`PICO-MULTIMODAL-COMPARISON-20261208.md`](PICO-MULTIMODAL-COMPARISON-20261208.md)。
+- [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) — v0.10.0 推荐草稿器（754 MB，零额外 VRAM，80 张量同构替换）。
 - [`NVIDIA TensorRT-Edge-LLM`](https://github.com/NVIDIA/TensorRT-Edge-LLM) — 历史线 `qwen4-vision-worker` 所封装的 `Qwen3VLViTRunner` 视觉运行时。
 - 模型：`Qwen4-35B-A3B-NVFP4` + `FP8 DFlash2` 草稿器（RadixArk 发布，Apache-2.0）。
 - 预构建引擎与 Web UI 发布：本仓 [Release `v0.9.0-512k-cu1351-thor`](https://github.com/iSenlink06/thor-llm/releases/tag/v0.9.0-512k-cu1351-thor)。
