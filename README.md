@@ -5,7 +5,7 @@
 > 📌 **现役部署已升级到 Qwen4-35B-A3B（2026-12-09）** — 本仓（llama.cpp / vLLM 0.32 /
 > Qwen3.8 系列）为**历史评测线保留**，其数据与方法论仍有参考价值。当前本地 Thor 主机
 > 的现役部署（Qwen4-35B-A3B 256K 多模态 + In-Flight Batching，CUDA 13.5 栈）见
-> **thor-edge-llm-cu13-trt**；
+> **[thor-cu13](https://github.com/iSenlink06/thor-cu13)**（TensorRT Edge-LLM 评测线 + cu13 底座，独立仓）；
 > 标准版权重直接取 **[HF Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**（Apache-2.0 官方开源，无需镜像）。
 
 > 🚀 **统一底座 · CUDA 13.2 共用底座（2026-10-22）** — LLM / H3 / Image / vLLM 四条部署线的共同基础，
