@@ -1,0 +1,32 @@
+[Unit]
+Description=Thor05 qwen4-35b (pico-qwen4 v0.9.0-512k CU13.5.1 + FP8 DFlash2 + 27L ViT, 2x512K, pool 46G) 0.0.0.0:8080
+After=network-online.target nv_init.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PICO_MODEL_DIR=/zeekr_data/models/qwen4-edgellm/ckpt
+Environment=PICO_DFLASH2_DIR=/zeekr_data/models/qwen4-dflash2
+Environment=PICO_DENSE_DTYPE=fp8
+Environment=PICO_KV_DTYPE=fp8
+Environment=PICO_MAX_SLOTS=2
+Environment=PICO_MAX_CONTEXT=524288
+Environment=PICO_ALIAS=qwen4-35b
+Environment=PICO_HOST=0.0.0.0
+Environment=PICO_PORT=8080
+Environment=PICO_WEB_DIR=/zeekr_map/pico-v090-cu1351/web
+Environment=PICO_DEFAULT_TEMPERATURE=0.3
+Environment=PICO_DEFAULT_EFFORT=high
+Environment=PICO_DEFAULT_PRESENCE_PENALTY=0.0
+Environment=PICO_HUGEPAGES=23552
+Environment=PICO_HC4_L2_PIN=0
+Environment=PICO_KV_RAM_CACHE_GB=6
+ExecStartPre=+/zeekr_map/pico-v090-cu1351/prestart-thor05.sh
+ExecStart=/zeekr_map/pico-v090-cu1351/serve-qwen4.sh
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

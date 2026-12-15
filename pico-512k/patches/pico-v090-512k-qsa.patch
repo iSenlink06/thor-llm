@@ -1,0 +1,31 @@
+diff --git a/src/kernels/qsa.cu b/src/kernels/qsa.cu
+index 493296b..c310b0e 100644
+--- a/src/kernels/qsa.cu
++++ b/src/kernels/qsa.cu
+@@ -6367,7 +6367,7 @@ void run_qsa_indexer_topk(cublasHandle_t cublas,
+         int v = std::atoi(e);
+         return (v >= 7) ? 7 : v;
+     }();
+-    const int idx_mode = (idx_mode_env < 0) ? ((max_groups > 2048) ? 7 : 6) : idx_mode_env;
++    const int idx_mode = (idx_mode_env < 0) ? ((max_groups > 2048 && max_groups <= 65536) ? 7 : 6) : idx_mode_env;
+ 
+     // Mode 7: Fused Blackwell sm_110a 2D TMA + tcgen05 BF16 Indexer + Packed uint32_t Filter (ZERO s_tile!)
+     //   Packed (key<<16)|g_abs fits 100% exactly for max_groups <= 65536 (full 262,144 context!).
+@@ -18845,7 +18845,7 @@ bool run_qsa_sparse_union128(const __nv_bfloat16* q_gate,
+ // ============================================================================
+ // 6. Static-CUDA-Graph-Safe 3D-Grid Batched QSA Kernels (1 launch across B slots!)
+ // ============================================================================
+-constexpr size_t kQsaIdxScoreSlotFloats = (size_t)kDfBlock * 65536ull; // 2 MiB/slot (max_ctx=262144 -> 65536 groups)
++constexpr size_t kQsaIdxScoreSlotFloats = (size_t)kDfBlock * 131072ull; // 4 MiB/slot (supports up to max_ctx=524288 -> 131072 groups)
+ constexpr size_t kQsaUnionSlotBytes     = 32768ull;                    // 32 KiB/slot (16K blocks + 4K masks + 4B cnt)
+ 
+ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* q_gate,
+@@ -19651,7 +19651,7 @@ __global__ void k_qsa_commit_tail_batch(const BatchStepMeta* __restrict__ meta,
+ //   - Path-specific newly-completed compressed indexer groups (<= 2 per node) are scored per-branch!
+ //   - Winning accepted path commit copies K/V into cache & updates idx_k_comp + idx_k_tail bit-exactly!
+ // ============================================================================
+-constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 65536ull; // 4 MiB/slot (max_ctx=262144)
++constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 131072ull; // 8 MiB/slot (supports up to max_ctx=524288 -> 131072 groups)
+ constexpr size_t kQsaTreeUnionSlotBytes  = 65536ull; // 32K blocks + 16K u16 masks + cnt + 16B tree_grp_sel
+ constexpr int    kTreeUnionHash          = 16384;    // 2x headroom for worst-case 16*512=8192 unique blocks!
+ constexpr int    kTreeUnionMask          = kTreeUnionHash - 1;

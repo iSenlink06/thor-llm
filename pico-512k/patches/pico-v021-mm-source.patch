@@ -1,0 +1,1730 @@
+diff --git a/server.py b/server.py
+index 83c6e24..dd64c6c 100644
+--- a/server.py
++++ b/server.py
+@@ -15,8 +15,10 @@ import json
+ import os
+ import re
+ import socket
++import struct
+ import sys
+ import time
++import urllib.request
+ import uuid
+ from pathlib import Path
+ from typing import Any
+@@ -24,9 +26,12 @@ from typing import Any
+ import tiktoken
+ 
+ # Official Qwen4 special token IDs (from tokenizer_config.json)
+-TOK_ENDOFTEXT = 248044
+-TOK_IM_START  = 248045
+-TOK_IM_END    = 248046
++TOK_ENDOFTEXT    = 248044
++TOK_IM_START     = 248045
++TOK_IM_END       = 248046
++TOK_VISION_START = 248053
++TOK_VISION_END   = 248054
++TOK_IMAGE_PAD    = 248056
+ TOK_TOOL_O    = 248058
+ TOK_TOOL_C    = 248059
+ TOK_THINK_O   = 248068
+@@ -171,6 +176,186 @@ def _default_temperature() -> float:
+     return 1.0  # Official Qwen4 generation_config.json default (avoids greedy thinking loops)
+ 
+ 
++
++class VisionWorkerClient:
++    """Async client to qwen4-vision-worker Unix domain socket (TRT Qwen3VLViTRunner)."""
++
++    def __init__(self, sock_path: str):
++        self.sock_path = sock_path
++        self._last_alive_ts: float = 0.0
++
++    async def ping(self) -> bool:
++        now = time.monotonic()
++        if os.path.exists(self.sock_path) and (now - self._last_alive_ts) < 5.0:
++            return True
++        try:
++            reader, writer = await asyncio.open_unix_connection(self.sock_path)
++            writer.write(struct.pack("<I", 0))
++            await writer.drain()
++            raw = await asyncio.wait_for(reader.readexactly(4), timeout=5.0)
++            writer.close()
++            await writer.wait_closed()
++            ok = struct.unpack("<i", raw)[0] == 0
++            if ok:
++                self._last_alive_ts = time.monotonic()
++            return ok
++        except Exception:
++            return False
++
++    async def encode_images(self, images_bytes: list[bytes]) -> tuple[list[tuple[int, int, int, int]], bytes]:
++        reader, writer = await asyncio.open_unix_connection(self.sock_path, limit=64 * 1024 * 1024)
++        try:
++            writer.write(struct.pack("<I", len(images_bytes)))
++            for img in images_bytes:
++                writer.write(struct.pack("<I", len(img)))
++                writer.write(img)
++            await writer.drain()
++
++            status = struct.unpack("<i", await reader.readexactly(4))[0]
++            if status != 0:
++                err_len = struct.unpack("<I", await reader.readexactly(4))[0]
++                err_msg = (await reader.readexactly(err_len)).decode("utf-8", errors="replace") if err_len else "unknown vision error"
++                raise RuntimeError(f"qwen4-vision-worker failed: {err_msg}")
++
++            n_spans = struct.unpack("<I", await reader.readexactly(4))[0]
++            spans: list[tuple[int, int, int, int]] = []
++            for _ in range(n_spans):
++                spans.append(struct.unpack("<4i", await reader.readexactly(16)))
++            total_toks, hidden_size = struct.unpack("<II", await reader.readexactly(8))
++            if hidden_size != 2048:
++                raise RuntimeError(f"unexpected vision hidden_size={hidden_size}, expected 2048")
++            embeds_bytes = await reader.readexactly(total_toks * hidden_size * 2) if total_toks > 0 else b""
++            self._last_alive_ts = time.monotonic()
++            return spans, embeds_bytes
++        finally:
++            writer.close()
++            try:
++                await writer.wait_closed()
++            except Exception:
++                pass
++
++
++def _extract_image_sources(messages: list[dict]) -> list[str]:
++    srcs: list[str] = []
++    for m in messages:
++        content = m.get("content")
++        if not isinstance(content, list):
++            continue
++        for part in content:
++            if not isinstance(part, dict):
++                continue
++            ptype = part.get("type")
++            if ptype not in ("image", "image_url"):
++                continue
++            src = None
++            iu = part.get("image_url")
++            if isinstance(iu, dict):
++                src = iu.get("url")
++            elif isinstance(iu, str):
++                src = iu
++            if src is None:
++                im = part.get("image")
++                if isinstance(im, dict):
++                    src = im.get("url")
++                elif isinstance(im, str):
++                    src = im
++            if src is None and isinstance(part.get("url"), str):
++                src = part.get("url")
++            if src is None and isinstance(part.get("source"), dict):
++                s = part["source"]
++                if s.get("type") == "base64" and s.get("data"):
++                    mt = s.get("media_type") or "image/png"
++                    src = f"data:{mt};base64,{s['data']}"
++                elif s.get("type") == "url" and s.get("url"):
++                    src = s["url"]
++            if not src or not isinstance(src, str):
++                raise ValueError(f"unsupported image part payload: {part!r}")
++            srcs.append(src)
++    return srcs
++
++
++def _load_image_bytes(src: str) -> bytes:
++    if src.startswith("data:"):
++        comma = src.find(",")
++        if comma < 0:
++            raise ValueError("invalid data URI image")
++        meta = src[:comma].lower()
++        payload = src[comma + 1 :]
++        if ";base64" in meta:
++            return base64.b64decode(payload, validate=False)
++        return payload.encode("utf-8")
++    if src.startswith("file://"):
++        return Path(src[7:]).read_bytes()
++    if src.startswith("http://") or src.startswith("https://"):
++        req = urllib.request.Request(src, headers={"User-Agent": "pico-qwen4/1.0"})
++        with urllib.request.urlopen(req, timeout=30.0) as resp:
++            return resp.read()
++    p = Path(src)
++    if p.is_file():
++        return p.read_bytes()
++    return base64.b64decode(src, validate=False)
++
++
++def expand_mm_tokens_and_mrope(
++    base_ids: list[int],
++    spans: list[tuple[int, int, int, int]],
++    embeds_bytes: bytes,
++) -> tuple[list[int], bytes]:
++    expanded: list[int] = []
++    mrope: list[int] = []
++    last_text_start = 0
++    start_idx = 0
++    span_idx = 0
++    total_img_toks = 0
++    n = len(base_ids)
++    i = 0
++
++    while i < n:
++        if base_ids[i] == TOK_VISION_START and i + 1 < n and base_ids[i + 1] == TOK_IMAGE_PAD:
++            if span_idx >= len(spans):
++                raise RuntimeError(f"more <|vision_start|><|image_pad|> placeholders than encoded image spans ({len(spans)})")
++            text_len = (i + 1) - last_text_start
++            for j in range(text_len):
++                expanded.append(base_ids[last_text_start + j])
++                p = start_idx + j
++                mrope.extend((p, p, p))
++            gt, gh, gw, ntok = spans[span_idx]
++            span_idx += 1
++            if gt * gh * gw != ntok or ntok <= 0:
++                raise RuntimeError(f"invalid vision span {(gt, gh, gw, ntok)}")
++            base_p = start_idx + text_len
++            for t in range(gt):
++                for h in range(gh):
++                    for w in range(gw):
++                        expanded.append(TOK_IMAGE_PAD)
++                        mrope.extend((base_p + t, base_p + h, base_p + w))
++            total_img_toks += ntok
++            start_idx += text_len + max(gt, gh, gw)
++            last_text_start = i + 2
++            i += 2
++        else:
++            i += 1
++
++    if span_idx != len(spans):
++        raise RuntimeError(f"unused image spans: used {span_idx} of {len(spans)}")
++    rem = n - last_text_start
++    for j in range(rem):
++        expanded.append(base_ids[last_text_start + j])
++        p = start_idx + j
++        mrope.extend((p, p, p))
++
++    if total_img_toks * 2048 * 2 != len(embeds_bytes):
++        raise RuntimeError(f"vision embed byte size mismatch: {len(embeds_bytes)} vs {total_img_toks * 4096}")
++
++    mrope_delta = (start_idx + rem) - len(expanded)
++    hdr = struct.pack("<iII", mrope_delta, len(expanded), total_img_toks)
++    pos_arr = array.array("i", mrope)
++    if sys.byteorder != "little":
++        pos_arr.byteswap()
++    mm_payload = hdr + pos_arr.tobytes() + embeds_bytes
++    return expanded, mm_payload
++
++
+ class PicoEngineClient:
+     """Async client to pico-qwen4 Unix domain socket (true multi-slot continuous batching + instant cancel)."""
+ 
+@@ -214,11 +399,18 @@ class PicoEngineClient:
+         presence_penalty: float = 0.0,
+         frequency_penalty: float = 0.0,
+         repetition_penalty: float = 1.0,
++        mm_payload: bytes | None = None,
+     ):
+         req_id = uuid.uuid4().hex[:12]
+         use_ascii = os.environ.get("PICO_IPC_ASCII", "0") == "1"
++        mm_path = f"/dev/shm/pico_mm_{req_id}.bin" if mm_payload is not None else None
+ 
+         def _build_cmd() -> bytes:
++            if mm_payload is not None and mm_path is not None:
++                stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
++                prompt_csv = ",".join(map(str, prompt_ids))
++                Path(mm_path).write_bytes(mm_payload)
++                return f"MMREQ {req_id} {max_tokens} {temperature:.6f} {top_p:.6f} {top_k} {seed} {stop_csv} {prompt_csv} {mm_path}\n".encode("ascii")
+             if use_ascii and presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
+                 stop_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
+                 prompt_csv = ",".join(map(str, prompt_ids))
+@@ -236,6 +428,11 @@ class PicoEngineClient:
+ 
+         cmd_bytes = await asyncio.to_thread(_build_cmd)
+         if cancel_event is not None and cancel_event.is_set():
++            if mm_path is not None:
++                try:
++                    os.unlink(mm_path)
++                except OSError:
++                    pass
+             return
+ 
+         # Open dedicated Unix socket per request for true 4-slot batched scheduling in pico-qwen4!
+@@ -311,6 +508,11 @@ class PicoEngineClient:
+                     await cancel_task
+                 except BaseException:
+                     pass
++            if mm_path is not None:
++                try:
++                    os.unlink(mm_path)
++                except OSError:
++                    pass
+             writer.close()
+             try:
+                 await writer.wait_closed()
+@@ -370,12 +572,16 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
+             msgs.append(entry)
+         else:
+             # user message may contain text and/or tool_result blocks
+-            user_texts = []
++            user_parts: list[dict] = []
++            has_img = False
+             for blk in content:
+                 if not isinstance(blk, dict):
+                     continue
+                 bt = blk.get("type")
+                 if bt == "tool_result":
++                    if user_parts:
++                        msgs.append({"role": "user", "content": user_parts if has_img else "".join(p["text"] for p in user_parts)})
++                        user_parts, has_img = [], False
+                     rc = blk.get("content", "")
+                     if isinstance(rc, list):
+                         rc = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
+@@ -387,9 +593,12 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict], list
+                         }
+                     )
+                 elif bt == "text":
+-                    user_texts.append(blk.get("text", ""))
+-            if user_texts:
+-                msgs.append({"role": "user", "content": "".join(user_texts)})
++                    user_parts.append({"type": "text", "text": blk.get("text", "")})
++                elif bt in ("image", "image_url"):
++                    has_img = True
++                    user_parts.append(blk)
++            if user_parts:
++                msgs.append({"role": "user", "content": user_parts if has_img else "".join(p["text"] for p in user_parts)})
+ 
+     tools_out = None
+     if body.get("tools"):
+@@ -492,12 +701,13 @@ def responses_input_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict]
+ # Minimal Async HTTP/1.1 Server (Zero external web-framework deps!)
+ # ============================================================================
+ class PicoHttpServer:
+-    def __init__(self, model_dir: str, alias: str, sock_path: str, max_context: int = 262144):
++    def __init__(self, model_dir: str, alias: str, sock_path: str, max_context: int = 262144, vision_sock: str = ""):
+         self.alias = alias
+         self.max_context = max_context
+         self.tok = LightweightQwen4Tokenizer(model_dir)
+         self.enc_mod = load_encoding_qwen4(model_dir)
+         self.engine = PicoEngineClient(sock_path)
++        self.vision = VisionWorkerClient(vision_sock) if vision_sock else None
+ 
+     @staticmethod
+     async def _watch_client_eof(reader: asyncio.StreamReader, cancel_event: asyncio.Event):
+@@ -551,7 +761,8 @@ class PicoHttpServer:
+ 
+             if method == "GET" and path == "/health":
+                 ok = await self.engine.ping()
+-                await self.send_json(writer, 200 if ok else 503, {"status": "ok" if ok else "unavailable", "model": self.alias})
++                vis_ok = await self.vision.ping() if self.vision is not None else False
++                await self.send_json(writer, 200 if ok else 503, {"status": "ok" if ok else "unavailable", "model": self.alias, "max_batch_size": 4, "in_flight_batching": True, "multimodal": bool(vis_ok), "context_cache": True, "streaming": True, "max_context": self.max_context})
+             elif method == "GET" and path == "/v1/models":
+                 await self.send_json(
+                     writer,
+@@ -758,6 +969,19 @@ class PicoHttpServer:
+                 f"prompt length ({len(prompt_ids)} tokens) exceeds max_context limit ({max_prompt} tokens)"
+             )
+ 
++    async def prepare_prompt_and_mm(
++        self, messages: list[dict], tools: list[dict] | None, body: dict[str, Any]
++    ) -> tuple[list[int], bytes | None]:
++        base_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
++        img_srcs = _extract_image_sources(messages)
++        if not img_srcs:
++            return base_ids, None
++        if self.vision is None:
++            raise RuntimeError("multimodal image input received but --vision-sock is not configured")
++        img_bytes = await asyncio.to_thread(lambda: [_load_image_bytes(s) for s in img_srcs])
++        spans, embeds_bytes = await self.vision.encode_images(img_bytes)
++        return await asyncio.to_thread(expand_mm_tokens_and_mrope, base_ids, spans, embeds_bytes)
++
+     async def _send_sse_keepalive(self, writer: asyncio.StreamWriter):
+         writer.write(b": keepalive\n\n")
+         await writer.drain()
+@@ -768,7 +992,7 @@ class PicoHttpServer:
+         t0 = time.perf_counter()
+         messages = self._apply_response_format(body.get("messages") or [], body.get("response_format"))
+         tools = body.get("tools")
+-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
++        prompt_ids, mm_payload = await self.prepare_prompt_and_mm(messages, tools, body)
+         self._validate_prompt_len(prompt_ids)
+ 
+         raw_max = body.get("max_completion_tokens")
+@@ -803,7 +1027,7 @@ class PicoHttpServer:
+                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                 cancel_event=cancel_event, keepalive_sec=4.0,
+                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+-                repetition_penalty=repetition_penalty,
++                repetition_penalty=repetition_penalty, mm_payload=mm_payload,
+             ):
+                 if ev == "keepalive":
+                     await self._send_sse_keepalive(writer)
+@@ -903,7 +1127,7 @@ class PicoHttpServer:
+             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+             cancel_event=cancel_event, keepalive_sec=0.0,
+             presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+-            repetition_penalty=repetition_penalty,
++            repetition_penalty=repetition_penalty, mm_payload=mm_payload,
+         ):
+             if ev == "tok":
+                 gen_ids.append(payload)
+@@ -1032,7 +1256,7 @@ class PicoHttpServer:
+     ) -> bool:
+         t0 = time.perf_counter()
+         messages, tools = anthropic_to_openai_messages(body)
+-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
++        prompt_ids, mm_payload = await self.prepare_prompt_and_mm(messages, tools, body)
+         self._validate_prompt_len(prompt_ids)
+ 
+         max_tokens = max(1, _opt_int(body.get("max_tokens"), 4096))
+@@ -1056,7 +1280,7 @@ class PicoHttpServer:
+                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                 cancel_event=cancel_event, keepalive_sec=0.0,
+                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+-                repetition_penalty=repetition_penalty,
++                repetition_penalty=repetition_penalty, mm_payload=mm_payload,
+             ):
+                 if ev == "tok":
+                     gen_ids.append(payload)
+@@ -1164,7 +1388,7 @@ class PicoHttpServer:
+             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+             cancel_event=cancel_event, keepalive_sec=4.0,
+             presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+-            repetition_penalty=repetition_penalty,
++            repetition_penalty=repetition_penalty, mm_payload=mm_payload,
+         ):
+             if ev == "keepalive":
+                 await send_ev("ping", {"type": "ping"})
+@@ -1300,7 +1524,7 @@ class PicoHttpServer:
+         text_cfg = body.get("text") if isinstance(body.get("text"), dict) else {}
+         fmt = text_cfg.get("format") or body.get("response_format")
+         messages = self._apply_response_format(messages, fmt)
+-        prompt_ids = await asyncio.to_thread(self.render_prompt, messages, tools, body)
++        prompt_ids, mm_payload = await self.prepare_prompt_and_mm(messages, tools, body)
+         self._validate_prompt_len(prompt_ids)
+ 
+         raw_max = body.get("max_output_tokens")
+@@ -1327,7 +1551,7 @@ class PicoHttpServer:
+                 prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+                 cancel_event=cancel_event, keepalive_sec=0.0,
+                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+-                repetition_penalty=repetition_penalty,
++                repetition_penalty=repetition_penalty, mm_payload=mm_payload,
+             ):
+                 if ev == "tok":
+                     gen_ids.append(payload)
+@@ -1512,7 +1736,7 @@ class PicoHttpServer:
+             prompt_ids, max_tokens, temperature, top_p, top_k, seed, [TOK_IM_END, TOK_ENDOFTEXT],
+             cancel_event=cancel_event, keepalive_sec=4.0,
+             presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+-            repetition_penalty=repetition_penalty,
++            repetition_penalty=repetition_penalty, mm_payload=mm_payload,
+         ):
+             if ev == "keepalive":
+                 await self._send_sse_keepalive(writer)
+@@ -1617,10 +1841,10 @@ class PicoHttpServer:
+ 
+ 
+ async def main_async(args):
+-    srv = PicoHttpServer(args.model, args.alias, args.sock, max_context=args.max_context)
++    srv = PicoHttpServer(args.model, args.alias, args.sock, max_context=args.max_context, vision_sock=args.vision_sock)
+     server = await asyncio.start_server(srv.handle_client, args.host, args.port, limit=64 * 1024 * 1024)
+     print(
+-        f"[pico-qwen4-http] Serving '{args.alias}' on http://{args.host}:{args.port} -> {args.sock} (max_context={args.max_context})",
++        f"[pico-qwen4-http] Serving '{args.alias}' on http://{args.host}:{args.port} -> {args.sock} vision={args.vision_sock or 'disabled'} (max_context={args.max_context})",
+         flush=True,
+     )
+     async with server:
+@@ -1632,6 +1856,7 @@ if __name__ == "__main__":
+     ap.add_argument("--model", required=True, help="Raw HF Qwen4-35B-A3B-NVFP4 directory (for tiktoken.model + encoding_qwen4.py)")
+     ap.add_argument("--alias", default="qwen4-35b-a3b")
+     ap.add_argument("--sock", default="/tmp/pico-qwen4.sock")
++    ap.add_argument("--vision-sock", default="/tmp/qwen4-vision.sock")
+     ap.add_argument("--host", default="0.0.0.0")
+     ap.add_argument("--port", type=int, default=8000)
+     ap.add_argument("--max-context", type=int, default=262144)
+diff --git a/src/common.cuh b/src/common.cuh
+index 8538a8d..3f0af91 100644
+--- a/src/common.cuh
++++ b/src/common.cuh
+@@ -73,8 +73,9 @@ constexpr int kPleConvDil    = 3;
+ constexpr int kPleStateLen   = (kPleConvK - 1) * kPleConvDil; // 9
+ constexpr int kPleNumShards  = 128;
+ constexpr int kPleShardRows  = 1250028;
+-constexpr int kEosTokenId    = 248044;
+-constexpr int kImEndTokenId  = 248046;
++constexpr int kEosTokenId      = 248044;
++constexpr int kImEndTokenId    = 248046;
++constexpr int kImagePadTokenId = 248056;
+ 
+ // DFlash2 Speculative Drafter
+ constexpr int kDfLayers      = 5;
+@@ -148,7 +149,7 @@ struct StepMeta {
+     int32_t pos_start;
+     int32_t anchor_token;
+     float   temperature;
+-    int32_t _pad;
++    int32_t rope_delta;
+ };
+ 
+ // GPU speculative verify / sampling result per active slot (8 bytes/slot -> 32 bytes total D2H!)
+@@ -162,6 +163,7 @@ constexpr int kMaxPenaltyToks = 4096;
+ 
+ struct BatchStepMeta {
+     int32_t pos_start[kMaxSlots];
++    int32_t rope_delta[kMaxSlots];
+     int32_t anchor_token[kMaxSlots];
+     int32_t n_commit[kMaxSlots];
+     float   temperature[kMaxSlots];
+diff --git a/src/engine.cu b/src/engine.cu
+index 945a988..0ac80ad 100644
+--- a/src/engine.cu
++++ b/src/engine.cu
+@@ -157,6 +157,7 @@ void SlotState::clear_prefix_cache() {
+ 
+ void SlotState::reset(cudaStream_t st) {
+     seq_len = 0;
++    rope_delta = 0;
+     pending_token = -1;
+     prev_tokens[0] = kEosTokenId;
+     prev_tokens[1] = kEosTokenId;
+@@ -203,7 +204,10 @@ Engine::~Engine() {
+         if (h_ple_pinned_[s][1]) cudaFreeHost(h_ple_pinned_[s][1]);
+     }
+     if (h_ple_dec_pinned_) cudaFreeHost(h_ple_dec_pinned_);
+-    if (h_ids_pinned_) cudaFreeHost(h_ids_pinned_);
++    if (h_ids_pinned_)        cudaFreeHost(h_ids_pinned_);
++    if (h_img_embeds_pinned_) cudaFreeHost(h_img_embeds_pinned_);
++    if (h_img_idx_pinned_)    cudaFreeHost(h_img_idx_pinned_);
++    if (h_mrope_pinned_)      cudaFreeHost(h_mrope_pinned_);
+     if (h_logits_one_) cudaFreeHost(h_logits_one_);
+     if (h_uni_pinned_) cudaFreeHost(h_uni_pinned_);
+     if (moe_ws_.h_meta_pinned) cudaFreeHost(moe_ws_.h_meta_pinned);
+@@ -406,6 +410,9 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
+     ws_aux_concat_.alloc((size_t)kMaxChunk * kDfNumTaps * kHidden * 2);
+     ws_logits_f32_.alloc((size_t)kMaxSlots * kDfBlock * kVocab * 4);
+     ws_token_ids_.alloc((size_t)kMaxChunk * 4);
++    ws_img_embeds_.alloc((size_t)kMaxChunk * kHidden * 2);
++    ws_img_idx_map_.alloc((size_t)kMaxChunk * sizeof(int32_t));
++    ws_mrope_pos_.alloc((size_t)kMaxChunk * 3 * sizeof(int32_t));
+     ws_argmax_out_.alloc((size_t)kMaxSlots * kDfBlock * 4);
+ 
+     // GDN verify trace slab (kMaxSlots * 30 layers * 8 tokens)
+@@ -501,6 +508,9 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
+     }
+     CUDA_CHECK(cudaHostAlloc(&h_ple_dec_pinned_, (size_t)kMaxSlots * kDfBlock * kPleEmbedDim * 2, cudaHostAllocDefault));
+     CUDA_CHECK(cudaHostAlloc(&h_ids_pinned_, (size_t)(kMaxChunk + kMaxSlots * kDfBlock) * sizeof(int32_t), cudaHostAllocDefault));
++    CUDA_CHECK(cudaHostAlloc(&h_img_embeds_pinned_, (size_t)kMaxChunk * kHidden * 2, cudaHostAllocDefault));
++    CUDA_CHECK(cudaHostAlloc(&h_img_idx_pinned_, (size_t)kMaxChunk * sizeof(int32_t), cudaHostAllocDefault));
++    CUDA_CHECK(cudaHostAlloc(&h_mrope_pinned_, (size_t)kMaxChunk * 3 * sizeof(int32_t), cudaHostAllocDefault));
+     CUDA_CHECK(cudaHostAlloc(&h_logits_one_, (size_t)kVocab * sizeof(float), cudaHostAllocDefault));
+     CUDA_CHECK(cudaHostAlloc(&h_uni_pinned_, (size_t)kMaxSlots * kDfDrafts * sizeof(float), cudaHostAllocDefault));
+ 
+@@ -612,7 +622,8 @@ void Engine::forward_target_gpu_body(SlotState& slot,
+                         ws_qsa_topk_.as<int32_t>(),
+                         ws_qsa_split_o_.as<float>(),
+                         ws_qsa_split_ml_.as<float>(),
+-                        fp8_scr, pos_start, T, !update_state, stream_main_, d_pos_start);
++                        fp8_scr, pos_start, T, !update_state, stream_main_, d_pos_start,
++                        slot.rope_delta, d_pos_start ? &d_step_meta_.as<StepMeta>()->rope_delta : nullptr, nullptr);
+         }
+ 
+         hc4_inject_and_mix(cublas_main_, lw.mlp_hc,
+@@ -928,6 +939,7 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
+     h_step_meta_->pos_start    = pos_anchor;
+     h_step_meta_->anchor_token = anchor;
+     h_step_meta_->temperature  = temperature;
++    h_step_meta_->rope_delta   = slot.rope_delta;
+     CUDA_CHECK(cudaMemcpyAsync(d_step_meta_.ptr, h_step_meta_, sizeof(StepMeta),
+                                cudaMemcpyHostToDevice, stream_main_));
+     if (!greedy && h_uniforms) {
+@@ -957,6 +969,7 @@ void Engine::launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
+ void Engine::fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const {
+     for (int b = 0; b < B; ++b) {
+         const SlotState& sl = slots_[slot_ids[b]];
++        m.rope_delta[b] = sl.rope_delta;
+         m.ple_conv[b]   = sl.ple_conv.as<__nv_bfloat16>();
+         m.df_ring[b]    = sl.df_ring;
+         m.slot_cand[b]  = sl.df_cand.as<int32_t>();
+@@ -1289,7 +1302,11 @@ void Engine::forward_target(SlotState& slot,
+                             bool capture_aux,
+                             bool compute_logits,
+                             bool logits_last_only,
+-                            const uint16_t* preloaded_ple_host) {
++                            const uint16_t* preloaded_ple_host,
++                            const uint16_t* chunk_img_embeds,
++                            const int32_t* chunk_img_map,
++                            int n_chunk_img_embeds,
++                            const int32_t* chunk_mrope_pos) {
+     // 1) Upload token IDs and immediately launch embed + Layer 0 on GPU so Layer-1 PLE disk lookup
+     //    overlaps concurrently on CPU while GPU executes Layer 0!
+     if (ple_h2d_pending_) {
+@@ -1300,9 +1317,30 @@ void Engine::forward_target(SlotState& slot,
+     CUDA_CHECK(cudaMemcpyAsync(ws_token_ids_.ptr, h_ids_pinned_, (size_t)T * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_main_));
+ 
++    const bool use_img = (chunk_img_embeds != nullptr && chunk_img_map != nullptr && n_chunk_img_embeds > 0);
++    const int32_t* d_mrope = nullptr;
++    if (chunk_mrope_pos != nullptr) {
++        std::memcpy(h_mrope_pinned_, chunk_mrope_pos, (size_t)T * 3 * sizeof(int32_t));
++        CUDA_CHECK(cudaMemcpyAsync(ws_mrope_pos_.ptr, h_mrope_pinned_, (size_t)T * 3 * sizeof(int32_t),
++                                   cudaMemcpyHostToDevice, stream_main_));
++        d_mrope = ws_mrope_pos_.as<int32_t>();
++    }
++    if (use_img) {
++        std::memcpy(h_img_embeds_pinned_, chunk_img_embeds, (size_t)n_chunk_img_embeds * kHidden * sizeof(uint16_t));
++        std::memcpy(h_img_idx_pinned_, chunk_img_map, (size_t)T * sizeof(int32_t));
++        CUDA_CHECK(cudaMemcpyAsync(ws_img_embeds_.ptr, h_img_embeds_pinned_, (size_t)n_chunk_img_embeds * kHidden * sizeof(uint16_t),
++                                   cudaMemcpyHostToDevice, stream_main_));
++        CUDA_CHECK(cudaMemcpyAsync(ws_img_idx_map_.ptr, h_img_idx_pinned_, (size_t)T * sizeof(int32_t),
++                                   cudaMemcpyHostToDevice, stream_main_));
++    }
++
+     // 2) Embed tokens and expand to 4 HC streams [T, 4, 2048]
+     embed_lookup_bf16(weights_.embed_tokens, ws_token_ids_.as<int32_t>(),
+                       ws_hyper_.as<__nv_bfloat16>(), T, true, stream_main_);
++    if (use_img) {
++        inject_image_embeds_bf16(ws_img_embeds_.as<__nv_bfloat16>(), ws_img_idx_map_.as<int32_t>(),
++                                 ws_hyper_.as<__nv_bfloat16>(), T, stream_main_);
++    }
+ 
+     __nv_bfloat16* fp8_scr = ws_fp8_dequant_.as<__nv_bfloat16>();
+     bool attn_mixed_ready = false;
+@@ -1383,7 +1421,8 @@ void Engine::forward_target(SlotState& slot,
+                         ws_qsa_topk_.as<int32_t>(),
+                         ws_qsa_split_o_.as<float>(),
+                         ws_qsa_split_ml_.as<float>(),
+-                        fp8_scr, pos_start, T, !update_state, stream_main_);
++                        fp8_scr, pos_start, T, !update_state, stream_main_, nullptr,
++                        slot.rope_delta, nullptr, d_mrope);
+         }
+ 
+         // L2-Resident Fused [Ablate] + Attention HC4 Residual Injection + MLP HC4 Mix!
+@@ -1967,6 +2006,7 @@ void Engine::save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_d
+         ck.df_valid_from = 0;
+     }
+     ck.pos = pos;
++    ck.rope_delta = slot.rope_delta;
+     ck.prev_tokens[0] = slot.prev_tokens[0];
+     ck.prev_tokens[1] = slot.prev_tokens[1];
+     ck.lru_seq = ++cache_lru_clock_;
+@@ -1997,6 +2037,7 @@ void Engine::restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_r
+         slot.df_ring.ctx_len = 0;
+     }
+     slot.seq_len = ck.pos;
++    slot.rope_delta = ck.rope_delta;
+     slot.pending_token = -1;
+     slot.prev_tokens[0] = ck.prev_tokens[0];
+     slot.prev_tokens[1] = ck.prev_tokens[1];
+@@ -2082,13 +2123,13 @@ void Engine::clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, in
+     }
+ }
+ 
+-int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids) {
++int Engine::alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids, bool allow_prefix_cache) {
+     // 1) Check longest usable prefix match among idle slots AND busy slots (eligible for D2D clone!)
+     int best_s = -1;
+     int best_pos = 0;
+     uint64_t best_lru = 0;
+     int best_busy_pos = 0;
+-    for (int s = 0; s < cfg_.max_slots; ++s) {
++    if (allow_prefix_cache) for (int s = 0; s < cfg_.max_slots; ++s) {
+         int ck = find_best_checkpoint(slots_[s], prompt_ids);
+         if (ck < 0) continue;
+         int p = slots_[s].ckpts[ck].pos;
+@@ -2232,6 +2273,7 @@ void Engine::start_session(ActiveSession& s, int slot_id, bool allow_prefix_cach
+         s.stats.cached_tokens = restore_pos;
+     } else {
+         slot.reset(stream_main_);
++        slot.rope_delta = s.rope_delta;
+         s.prefill_off = 0;
+         s.stats.cached_tokens = 0;
+     }
+@@ -2315,12 +2357,36 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool
+         s.ple_ready = true;
+     }
+ 
++    const uint16_t* c_img_ptr = nullptr;
++    const int32_t*  c_map_ptr = nullptr;
++    int             c_img_cnt = 0;
++    std::vector<int32_t>  local_img_map;
++    std::vector<uint16_t> local_img_embeds;
++    if (!s.img_embeds_bf16.empty() && (int)s.img_embed_map.size() == L) {
++        local_img_map.assign(chunk, -1);
++        for (int ti = 0; ti < chunk; ++ti) {
++            int gi = s.img_embed_map[chunk_start + ti];
++            if (gi >= 0) {
++                local_img_map[ti] = c_img_cnt++;
++                const uint16_t* src_e = s.img_embeds_bf16.data() + (size_t)gi * kHidden;
++                local_img_embeds.insert(local_img_embeds.end(), src_e, src_e + kHidden);
++            }
++        }
++        if (c_img_cnt > 0) {
++            c_img_ptr = local_img_embeds.data();
++            c_map_ptr = local_img_map.data();
++        }
++    }
++    const int32_t* c_mrope_ptr = (!s.mrope_pos.empty() && (int)s.mrope_pos.size() == L * 3)
++        ? (s.mrope_pos.data() + (size_t)chunk_start * 3)
++        : nullptr;
+     forward_target(slot, s.prompt_ids.data() + chunk_start, chunk, chunk_start,
+                    /*update_state=*/true,
+                    /*capture_aux=*/need_aux,
+                    /*compute_logits=*/is_last,
+                    /*logits_last_only=*/true,
+-                   preloaded);
++                   preloaded,
++                   c_img_ptr, c_map_ptr, c_img_cnt, c_mrope_ptr);
+     update_prev_tokens(slot.prev_tokens, s.prompt_ids.data() + chunk_start, chunk);
+ 
+     // If other slots are decoding on the same tick, join the overlapped prefetch (already done!)
+@@ -2332,11 +2398,12 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool
+     if (need_aux) {
+         int sub_beg = std::max(0, df_win_start - chunk_start);
+         int sub_n   = chunk - sub_beg;
++        const int32_t* df_mrope = c_mrope_ptr ? (ws_mrope_pos_.as<int32_t>() + (size_t)sub_beg * 3) : nullptr;
+         dflash2_materialize_ctx_kv(
+             cublas_main_, weights_.dflash2, slot.df_ring, df2_ws_,
+             ws_aux_concat_.as<__nv_bfloat16>() + (size_t)sub_beg * kDfNumTaps * kHidden,
+             ws_fp8_dequant_.as<__nv_bfloat16>(),
+-            chunk_start + sub_beg, sub_n, stream_main_);
++            chunk_start + sub_beg, sub_n, stream_main_, slot.rope_delta, df_mrope);
+     }
+ 
+     slot.cached_tokens.insert(slot.cached_tokens.end(),
+@@ -2737,20 +2804,21 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
+         commit_pending_ = true;
+ 
+         DFlash2KvRing* ctx_rings[kMaxSlots];
+-        int ctx_bidx[kMaxSlots], ctx_pos[kMaxSlots], ctx_ntok[kMaxSlots];
++        int ctx_bidx[kMaxSlots], ctx_pos[kMaxSlots], ctx_ntok[kMaxSlots], ctx_rdelta[kMaxSlots];
+         const int n_act = (int)still_active.size();
+         for (int i = 0; i < n_act; ++i) {
+             int b = active_bidx[i];
+-            ctx_rings[i] = &slots_[still_active[i]->slot_id].df_ring;
+-            ctx_bidx[i]  = b;
+-            ctx_pos[i]   = pos_verifys[b];
+-            ctx_ntok[i]  = commit_n[b];
++            ctx_rings[i]  = &slots_[still_active[i]->slot_id].df_ring;
++            ctx_bidx[i]   = b;
++            ctx_pos[i]    = pos_verifys[b];
++            ctx_ntok[i]   = commit_n[b];
++            ctx_rdelta[i] = slots_[still_active[i]->slot_id].rope_delta;
+         }
+         dflash2_materialize_ctx_kv_batch(
+             cublas_main_, weights_.dflash2, ctx_rings, df2_ws_,
+             ws_aux_concat_.as<__nv_bfloat16>(),
+             ws_fp8_dequant_.as<__nv_bfloat16>(),
+-            n_act, verify_blk, ctx_bidx, ctx_pos, ctx_ntok, stream_main_);
++            n_act, verify_blk, ctx_bidx, ctx_pos, ctx_ntok, stream_main_, ctx_rdelta);
+ 
+         const int next_draft_blk = choose_blk(still_active, /*allow_probe_reset=*/false);
+         if (next_draft_blk > 1) {
+@@ -3312,33 +3380,36 @@ bool Engine::run_kernel_selftests() {
+             CUDA_CHECK(cudaHostAlloc(&mws.h_meta_pinned, (size_t)3 * kExperts * sizeof(int32_t), cudaHostAllocDefault));
+             CUDA_CHECK(cudaHostAlloc(&mws.h_row_to_er,   kTestMaxRows * sizeof(int32_t), cudaHostAllocDefault));
+ 
+-            moe_test_nvfp4_compare(mw, mws, d_x.as<__nv_bfloat16>(), d_oref.as<float>(),
+-                                   d_otc.as<__nv_bfloat16>(), d_scratch.ptr, T, 0);
+-            CUDA_CHECK(cudaDeviceSynchronize());
++            if (lt_nvfp4_supported()) {
++                moe_test_nvfp4_compare(mw, mws, d_x.as<__nv_bfloat16>(), d_oref.as<float>(),
++                                       d_otc.as<__nv_bfloat16>(), d_scratch.ptr, T, 0);
++                CUDA_CHECK(cudaDeviceSynchronize());
++                std::vector<float> oref((size_t)T * kHidden);
++                std::vector<__nv_bfloat16> otc((size_t)T * kHidden);
++                CUDA_CHECK(cudaMemcpy(oref.data(), d_oref.ptr, d_oref.bytes, cudaMemcpyDeviceToHost));
++                CUDA_CHECK(cudaMemcpy(otc.data(),  d_otc.ptr,  d_otc.bytes,  cudaMemcpyDeviceToHost));
++                double sum_sq_err = 0.0, sum_sq_ref = 0.0;
++                float max_e = 0.0f;
++                for (size_t i = 0; i < oref.size(); ++i) {
++                    float r = oref[i], g = __bfloat162float(otc[i]);
++                    float d = std::fabs(r - g);
++                    max_e = std::max(max_e, d);
++                    sum_sq_err += (double)d * d;
++                    sum_sq_ref += (double)r * r;
++                }
++                double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
++                if (rel_l2 > 0.12) {
++                    fprintf(stderr, "FAIL moe_tcgen05_nvfp4 (T=128): rel_l2=%g max_err=%g\n", rel_l2, max_e);
++                    cublasDestroy(cb);
++                    return false;
++                }
++                fprintf(stderr, "  [PASS] moe_tcgen05_nvfp4 (T=128) exact vs mma_f16 ref (rel_l2=%g, max_err=%g)!\n", rel_l2, max_e);
++            } else {
++                fprintf(stderr, "  [SKIP] moe_tcgen05_nvfp4 (cublasLt NVFP4 unsupported on DriveOS stack -> mma<4> fallback active)\n");
++            }
+             cudaFreeHost(mws.h_meta_pinned);
+             cudaFreeHost(mws.h_row_to_er);
+ 
+-            std::vector<float> oref((size_t)T * kHidden);
+-            std::vector<__nv_bfloat16> otc((size_t)T * kHidden);
+-            CUDA_CHECK(cudaMemcpy(oref.data(), d_oref.ptr, d_oref.bytes, cudaMemcpyDeviceToHost));
+-            CUDA_CHECK(cudaMemcpy(otc.data(),  d_otc.ptr,  d_otc.bytes,  cudaMemcpyDeviceToHost));
+-            double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+-            float max_e = 0.0f;
+-            for (size_t i = 0; i < oref.size(); ++i) {
+-                float r = oref[i], g = __bfloat162float(otc[i]);
+-                float d = std::fabs(r - g);
+-                max_e = std::max(max_e, d);
+-                sum_sq_err += (double)d * d;
+-                sum_sq_ref += (double)r * r;
+-            }
+-            double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
+-            if (rel_l2 > 0.12) {
+-                fprintf(stderr, "FAIL moe_tcgen05_nvfp4 (T=128): rel_l2=%g max_err=%g\n", rel_l2, max_e);
+-                cublasDestroy(cb);
+-                return false;
+-            }
+-            fprintf(stderr, "  [PASS] moe_tcgen05_nvfp4 (T=128) exact vs mma_f16 ref (rel_l2=%g, max_err=%g)!\n", rel_l2, max_e);
+-
+             // Also verify zero-SMEM uint4 MMA MoE at T=1, T=8, T=16, and T=32 (M_TILES=1,2,4 single-pass weight reuse!)
+             GpuBuf d_xf, d_of2;
+             d_xf.alloc((size_t)64 * kHidden * 2);
+diff --git a/src/engine.cuh b/src/engine.cuh
+index c2ddd03..3baadeb 100644
+--- a/src/engine.cuh
++++ b/src/engine.cuh
+@@ -65,6 +65,7 @@ constexpr int kSlotTotalCkpts  = kSlotTipCkpts + kSlotAnchorCkpts;
+ 
+ struct PrefixCheckpoint {
+     int      pos = 0;             // 0 = invalid/empty
++    int32_t  rope_delta = 0;
+     int32_t  prev_tokens[2] = {kEosTokenId, kEosTokenId};
+     bool     has_df_ring = false; // true for Tip slots (allocated with df_k_ring/df_v_ring)
+     bool     df_ring_populated = false;
+@@ -83,6 +84,7 @@ struct SlotState {
+     int  slot_id = 0;
+     bool in_use = false;
+     int  seq_len = 0;
++    int32_t rope_delta = 0;
+     int32_t pending_token = -1;
+     int32_t prev_tokens[2] = {kEosTokenId, kEosTokenId}; // last 2 committed tokens for PLE n-gram
+ 
+@@ -139,6 +141,10 @@ public:
+     struct ActiveSession {
+         int slot_id = -1;
+         std::vector<int32_t> prompt_ids;
++        int32_t rope_delta = 0;
++        std::vector<uint16_t> img_embeds_bf16;
++        std::vector<int32_t>  img_embed_map;
++        std::vector<int32_t>  mrope_pos;
+         int prefill_off = 0;
+         SamplingParams params;
+         uint64_t rng = 42;
+@@ -205,7 +211,7 @@ public:
+     };
+ 
+     int  alloc_slot();
+-    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids);
++    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids, bool allow_prefix_cache = true);
+     void free_slot(int slot_id);
+     void clear_all_prefix_caches();
+     void start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache = true);
+@@ -234,7 +240,11 @@ private:
+                         bool capture_aux,
+                         bool compute_logits,
+                         bool logits_last_only,
+-                        const uint16_t* preloaded_ple_host = nullptr);
++                        const uint16_t* preloaded_ple_host = nullptr,
++                        const uint16_t* chunk_img_embeds = nullptr,
++                        const int32_t* chunk_img_map = nullptr,
++                        int n_chunk_img_embeds = 0,
++                        const int32_t* chunk_mrope_pos = nullptr);
+ 
+     // Batched multi-slot target forward for B concurrent slots (blk=8 verify or blk=1 decode)!
+     void forward_target_batch(int B,
+@@ -359,6 +369,9 @@ private:
+     GpuBuf ws_aux_concat_;      // [2048, 10240] BF16
+     GpuBuf ws_logits_f32_;      // [8, 248320] FP32
+     GpuBuf ws_token_ids_;       // [2048] I32
++    GpuBuf ws_img_embeds_;      // [kMaxChunk, kHidden] BF16
++    GpuBuf ws_img_idx_map_;     // [kMaxChunk] I32
++    GpuBuf ws_mrope_pos_;       // [kMaxChunk, 3] I32
+     GpuBuf ws_argmax_out_;      // [8] I32
+ 
+     // Verify traces for 30 GDN layers per slot (for B = 1..kMaxSlots concurrent verify)
+@@ -373,6 +386,9 @@ private:
+     uint16_t* h_ple_pinned_[kMaxSlots][2] = {};      // max_slots * 2 * [4096, 2048] BF16 (<= 128 MiB)
+     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
+     int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
++    uint16_t* h_img_embeds_pinned_ = nullptr;
++    int32_t*  h_img_idx_pinned_ = nullptr;
++    int32_t*  h_mrope_pinned_ = nullptr;
+     float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB
+     float*    h_uni_pinned_ = nullptr;               // [kMaxSlots * 7] FP32
+ };
+diff --git a/src/kernels/dense.cu b/src/kernels/dense.cu
+index e3347b8..2a38da8 100644
+--- a/src/kernels/dense.cu
++++ b/src/kernels/dense.cu
+@@ -18,6 +18,7 @@ struct LtPlan {
+     cublasLtMatrixLayout_t C    = nullptr;
+     cublasLtMatrixLayout_t D    = nullptr;
+     cublasLtMatmulAlgo_t   algo{};
++    bool                   bad  = false;
+ };
+ 
+ struct LtManager {
+@@ -115,12 +116,18 @@ struct LtManager {
+             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.workspace_bytes, sizeof(ctx.workspace_bytes)));
+         cublasLtMatmulHeuristicResult_t res{};
+         int ret = 0;
+-        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+-            ctx.handle, p.desc, p.A, p.B, p.C, p.C, pref, 1, &res, &ret));
++        cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
++            ctx.handle, p.desc, p.A, p.B, p.C, p.C, pref, 1, &res, &ret);
+         cublasLtMatmulPreferenceDestroy(pref);
+-        if (ret == 0) {
+-            fprintf(stderr, "[pico-qwen4] cuBLASLt FP8 heuristic failed for M=%d N=%d K=%d\n", M_pad, N, K);
+-            std::exit(1);
++        if (hst != CUBLAS_STATUS_SUCCESS || ret == 0) {
++            static bool warned_fp8 = false;
++            if (!warned_fp8) {
++                fprintf(stderr, "[pico-qwen4] cuBLASLt FP8 heuristic NOT_SUPPORTED (code=%d) -> BF16 dequant fallback (M=%d N=%d K=%d)\n",
++                        (int)hst, M_pad, N, K);
++                warned_fp8 = true;
++            }
++            p.bad = true;
++            return fp8_plans.emplace(key, p).first->second;
+         }
+         p.algo = res.algo;
+         return fp8_plans.emplace(key, p).first->second;
+@@ -153,12 +160,12 @@ struct LtManager {
+             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.workspace_bytes, sizeof(ctx.workspace_bytes)));
+         cublasLtMatmulHeuristicResult_t res{};
+         int ret = 0;
+-        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+-            ctx.handle, p.desc, p.A, p.B, p.C, p.D, pref, 1, &res, &ret));
++        cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
++            ctx.handle, p.desc, p.A, p.B, p.C, p.D, pref, 1, &res, &ret);
+         cublasLtMatmulPreferenceDestroy(pref);
+-        if (ret == 0) {
+-            fprintf(stderr, "[pico-qwen4] cuBLASLt FP8->FP8 heuristic failed for M=%d N=%d K=%d\n", M_pad, N, K);
+-            std::exit(1);
++        if (hst != CUBLAS_STATUS_SUCCESS || ret == 0) {
++            p.bad = true;
++            return fp8_fp8out_plans.emplace(key, p).first->second;
+         }
+         p.algo = res.algo;
+         return fp8_fp8out_plans.emplace(key, p).first->second;
+@@ -187,12 +194,18 @@ struct LtManager {
+             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)));
+         cublasLtMatmulHeuristicResult_t res{};
+         int ret = 0;
+-        CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+-            ctx.handle, nvfp4_slot_desc[0], p.A, p.B, p.C, p.C, pref, 1, &res, &ret));
++        cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
++            ctx.handle, nvfp4_slot_desc[0], p.A, p.B, p.C, p.C, pref, 1, &res, &ret);
+         cublasLtMatmulPreferenceDestroy(pref);
+-        if (ret == 0) {
+-            fprintf(stderr, "[pico-qwen4] cuBLASLt NVFP4 heuristic failed for M=%d N=%d K=%d\n", M_pad, N, K);
+-            std::exit(1);
++        if (hst != CUBLAS_STATUS_SUCCESS || ret == 0) {
++            static int warn_cnt = 0;
++            if (warn_cnt < 5) {
++                fprintf(stderr, "[pico-qwen4] cuBLASLt NVFP4 heuristic failed (code=%d) for M=%d N=%d K=%d\n",
++                        (int)hst, M_pad, N, K);
++                ++warn_cnt;
++            }
++            p.bad = true;
++            return nvfp4_plans.emplace(key, p).first->second;
+         }
+         p.algo = res.algo;
+         LtPlan& stored = nvfp4_plans.emplace(key, p).first->second;
+@@ -3709,7 +3722,24 @@ LtContext& lt_context() {
+     return m.ctx;
+ }
+ 
++bool lt_nvfp4_supported() {
++    static int cached = -1;
++    if (cached < 0) {
++        LtManager& m = lt_mgr();
++        LtPlan& p = m.get_nvfp4_plan(64, 2 * kMoeFF, kHidden);
++        cached = p.bad ? 0 : 1;
++        if (!cached) {
++            fprintf(stderr, "[pico-qwen4] cuBLASLt NVFP4 heuristic unsupported on this stack -> mma<4> NVFP4 fallback\n");
++        }
++    }
++    return cached == 1;
++}
++
+ void lt_warmup_prefill_plans() {
++    if (const char* e = std::getenv("PICO_LT_WARMUP"); e && std::atoi(e) == 0) {
++        fprintf(stderr, "[pico-qwen4] lt_warmup_prefill_plans: skipped (PICO_LT_WARMUP=0)\n");
++        return;
++    }
+     LtManager& m = lt_mgr();
+     m.ensure_init();
+     // Pre-cache all common Blackwell tcgen05 FP8 dense & QSA sparse plans (eliminates cold first-request JIT!)
+@@ -3765,14 +3795,16 @@ void lt_warmup_prefill_plans() {
+             m.get_fp8_plan(mp, 256, nkv);
+         }
+     }
+-    // Native NVFP4 MoE GateUp (N=1024, K=2048) & Down (N=2048, K=512) for M_pad=16..4096
+-    for (int mp = 16; mp <= 4096; mp += 16) {
+-        m.get_nvfp4_plan(mp, 2 * kMoeFF, kHidden);
+-        m.get_nvfp4_plan(mp, kHidden, kMoeFF);
++    if (lt_nvfp4_supported()) {
++        for (int mp = 16; mp <= 4096; mp += 16) {
++            LtPlan& p1 = m.get_nvfp4_plan(mp, 2 * kMoeFF, kHidden);
++            LtPlan& p2 = m.get_nvfp4_plan(mp, kHidden, kMoeFF);
++            if (p1.bad || p2.bad) break;
++        }
+     }
+ }
+ 
+-void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
++bool lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
+                          const uint8_t* X_fp8,
+                          __nv_bfloat16* Y_bf16,
+                          const float* d_a_scale,
+@@ -3781,12 +3813,13 @@ void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
+                          cudaStream_t stream) {
+     LtManager& m = lt_mgr();
+     LtPlan& p = m.get_fp8_plan(M_pad, N, K);
++    if (p.bad) return false;
+     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+         p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_a_scale, sizeof(d_a_scale)));
+     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+         p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_b_scale, sizeof(d_b_scale)));
+     const float alpha = 1.0f, beta = 0.0f;
+-    CUBLAS_CHECK(cublasLtMatmul(
++    cublasStatus_t st = cublasLtMatmul(
+         m.ctx.handle, p.desc,
+         &alpha,
+         W_fp8,  p.A,
+@@ -3794,7 +3827,12 @@ void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
+         &beta,
+         Y_bf16, p.C,
+         Y_bf16, p.C,
+-        &p.algo, m.ctx.workspace, m.ctx.workspace_bytes, stream));
++        &p.algo, m.ctx.workspace, m.ctx.workspace_bytes, stream);
++    if (st != CUBLAS_STATUS_SUCCESS) {
++        p.bad = true;
++        return false;
++    }
++    return true;
+ }
+ 
+ void lt_fp8_gemm_fp8out(const uint8_t* W_fp8,
+@@ -3845,6 +3883,10 @@ void lt_nvfp4_gemm_bf16out_slot(int slot,
+                                 cudaStream_t stream) {
+     LtManager& m = lt_mgr();
+     LtPlan& p = m.get_nvfp4_plan(M_pad, N, K);
++    if (p.bad) {
++        fprintf(stderr, "[pico-qwen4] FATAL: lt_nvfp4_gemm_bf16out_slot called with bad plan M=%d N=%d K=%d\n", M_pad, N, K);
++        std::exit(1);
++    }
+     const int s = slot & (LtManager::kNvfp4Slots - 1);
+     cublasLtMatmulDesc_t desc = m.nvfp4_slot_desc[s];
+     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+@@ -3917,19 +3959,19 @@ bool dense_linear(cublasHandle_t cublas,
+             int g2 = (int)std::min<size_t>(4096, (total_u4 + 255) / 256);
+             k_bf16_to_fp8_u4<<<g2, 256, 0, stream>>>(X, x_fp8, ctx.d_part_amax, ctx.d_x_scale, M, M_pad, W.K);
+ 
+-            lt_fp8_gemm_bf16out(W.fp8, x_fp8, y_gemm, ctx.d_one, ctx.d_x_scale, M_pad, W.N, W.K, stream);
+-
+-            if (direct_out && skip_row_scale) {
+-                return true; // Caller applies W.row_scale[n] in its fused consumer kernel!
+-            }
+-            const size_t out_u4 = (size_t)M * (W.N >> 3);
+-            int g3 = (int)std::min<size_t>(4096, (out_u4 + 255) / 256);
+-            if (accumulate) {
+-                k_apply_col_scale_bf16<true><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
+-            } else {
+-                k_apply_col_scale_bf16<false><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
++            if (lt_fp8_gemm_bf16out(W.fp8, x_fp8, y_gemm, ctx.d_one, ctx.d_x_scale, M_pad, W.N, W.K, stream)) {
++                if (direct_out && skip_row_scale) {
++                    return true; // Caller applies W.row_scale[n] in its fused consumer kernel!
++                }
++                const size_t out_u4 = (size_t)M * (W.N >> 3);
++                int g3 = (int)std::min<size_t>(4096, (out_u4 + 255) / 256);
++                if (accumulate) {
++                    k_apply_col_scale_bf16<true><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
++                } else {
++                    k_apply_col_scale_bf16<false><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, M, W.N);
++                }
++                return false;
+             }
+-            return false;
+         }
+     }
+ 
+@@ -3990,16 +4032,17 @@ bool dense_linear_prequant_fp8(cublasHandle_t cublas,
+         if (y_tmp_bytes <= qx.tail_bytes) {
+             LtContext& ctx = lt_context();
+             __nv_bfloat16* y_gemm = direct_out ? Y : qx.tail_scratch;
+-            lt_fp8_gemm_bf16out(W.fp8, qx.x_fp8, y_gemm, ctx.d_one, qx.d_x_scale, qx.M_pad, W.N, W.K, stream);
+-            if (direct_out && skip_row_scale) return true;
+-            const size_t out_u4 = (size_t)qx.M * (W.N >> 3);
+-            int g3 = (int)std::min<size_t>(4096, (out_u4 + 255) / 256);
+-            if (accumulate) {
+-                k_apply_col_scale_bf16<true><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
+-            } else {
+-                k_apply_col_scale_bf16<false><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
++            if (lt_fp8_gemm_bf16out(W.fp8, qx.x_fp8, y_gemm, ctx.d_one, qx.d_x_scale, qx.M_pad, W.N, W.K, stream)) {
++                if (direct_out && skip_row_scale) return true;
++                const size_t out_u4 = (size_t)qx.M * (W.N >> 3);
++                int g3 = (int)std::min<size_t>(4096, (out_u4 + 255) / 256);
++                if (accumulate) {
++                    k_apply_col_scale_bf16<true><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
++                } else {
++                    k_apply_col_scale_bf16<false><<<g3, 256, 0, stream>>>(y_gemm, W.row_scale, Y, qx.M, W.N);
++                }
++                return false;
+             }
+-            return false;
+         }
+     }
+     return dense_linear(cublas, W, X_bf16_fallback, Y, qx.M, qx.tail_scratch, stream, accumulate, skip_row_scale);
+@@ -4409,6 +4452,27 @@ void embed_lookup_bf16(const __nv_bfloat16* embed_table, const int32_t* token_id
+     k_embed_lookup<<<T, 256, 0, stream>>>(embed_table, token_ids, out, T, expand_hc4);
+ }
+ 
++__global__ void k_inject_image_embeds(const __nv_bfloat16* __restrict__ img_embeds,
++                                      const int32_t* __restrict__ img_idx_map,
++                                      __nv_bfloat16* __restrict__ hyper_out) {
++    const int t  = blockIdx.x;
++    const int tx = threadIdx.x;
++    const int idx = __ldg(img_idx_map + t);
++    if (idx < 0) return;
++    const uint4 v = __ldg(reinterpret_cast<const uint4*>(img_embeds + (size_t)idx * kHidden) + tx);
++    uint4* dst = reinterpret_cast<uint4*>(hyper_out + (size_t)t * kHCDim);
++#pragma unroll
++    for (int s = 0; s < kHC; ++s) {
++        dst[s * 256 + tx] = v;
++    }
++}
++
++void inject_image_embeds_bf16(const __nv_bfloat16* img_embeds, const int32_t* img_idx_map,
++                              __nv_bfloat16* hyper_out, int T, cudaStream_t stream) {
++    if (!img_embeds || !img_idx_map || T <= 0) return;
++    k_inject_image_embeds<<<T, 256, 0, stream>>>(img_embeds, img_idx_map, hyper_out);
++}
++
+ void rmsnorm_plain_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w,
+                         __nv_bfloat16* out, int T, int D, cudaStream_t stream) {
+     if (D == kHidden) {
+diff --git a/src/kernels/dense.cuh b/src/kernels/dense.cuh
+index 7a3ebbf..9e380f6 100644
+--- a/src/kernels/dense.cuh
++++ b/src/kernels/dense.cuh
+@@ -18,11 +18,12 @@ struct LtContext {
+ };
+ LtContext& lt_context();
+ void lt_warmup_prefill_plans();
++bool lt_nvfp4_supported();
+ 
+ // Blackwell tcgen05 FP8-E4M3 GEMM -> BF16 out (249 TFLOPS on Thor!):
+ // Row-major: Y_bf16[M_pad, N] = (X_fp8[M_pad, K] @ W_fp8[N, K]^T) * (*d_a_scale) * (*d_b_scale)
+ // Requires M_pad % 16 == 0, N % 16 == 0, K % 16 == 0.
+-void lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
++bool lt_fp8_gemm_bf16out(const uint8_t* W_fp8,
+                          const uint8_t* X_fp8,
+                          __nv_bfloat16* Y_bf16,
+                          const float* d_a_scale,
+@@ -245,6 +246,12 @@ void embed_lookup_bf16(const __nv_bfloat16* embed_table,
+                        bool expand_hc4,
+                        cudaStream_t stream);
+ 
++void inject_image_embeds_bf16(const __nv_bfloat16* img_embeds,
++                              const int32_t* img_idx_map,
++                              __nv_bfloat16* hyper_out,
++                              int T,
++                              cudaStream_t stream);
++
+ // Plain RMSNorm (w, NOT 1+w!) used by DFlash2: out = x * rsqrt(mean(x^2)+eps) * w
+ void rmsnorm_plain_bf16(const __nv_bfloat16* x,
+                         const __nv_bfloat16* w,
+diff --git a/src/kernels/dflash2.cu b/src/kernels/dflash2.cu
+index f41d9e4..c0a9918 100644
+--- a/src/kernels/dflash2.cu
++++ b/src/kernels/dflash2.cu
+@@ -26,7 +26,9 @@ __global__ void k_df_ctx_kv_store(const __nv_bfloat16* __restrict__ k_in,    //
+                                   const __nv_bfloat16* __restrict__ w_knorm, // [128] plain w!
+                                   __nv_bfloat16* __restrict__ k_ring_l,      // [kDfRingCap, 2, 128]
+                                   __nv_bfloat16* __restrict__ v_ring_l,      // [kDfRingCap, 2, 128]
+-                                  int pos_start) {
++                                  int pos_start,
++                                  int rope_delta = 0,
++                                  const int32_t* __restrict__ d_mrope_pos = nullptr) {
+     const int t = blockIdx.x;
+     const int h = blockIdx.y; // 0..1
+     const int d = threadIdx.x; // 0..127
+@@ -55,7 +57,8 @@ __global__ void k_df_ctx_kv_store(const __nv_bfloat16* __restrict__ k_in,    //
+     __nv_bfloat16* v_dst = v_ring_l + ((size_t)rpos * kDfKVHeads + h) * 128;
+     if (d < 64) {
+         float x0 = sm_k[d], x1 = sm_k[d + 64];
+-        apply_rope128_pair(x0, x1, pos, d);
++        const int mpos = d_mrope_pos ? __ldg(d_mrope_pos + t * 3) : (pos + rope_delta);
++        apply_rope128_pair(x0, x1, mpos, d);
+         k_dst[d]      = f32_to_bf16(x0);
+         k_dst[d + 64] = f32_to_bf16(x1);
+     }
+@@ -69,6 +72,7 @@ __global__ void k_df_qk_norm_rope(__nv_bfloat16* __restrict__ q_buf,         //
+                                   int pos_anchor,
+                                   const StepMeta* __restrict__ d_meta) {
+     const int pa = d_meta ? d_meta->pos_start : pos_anchor;
++    const int rdelta = d_meta ? d_meta->rope_delta : 0;
+     const int t = blockIdx.x;    // 0..7
+     const int h = blockIdx.y;    // 0..15 -> Q, 16..17 -> K
+     const int d = threadIdx.x;   // 0..127
+@@ -94,7 +98,7 @@ __global__ void k_df_qk_norm_rope(__nv_bfloat16* __restrict__ q_buf,         //
+     __syncthreads();
+     if (d < 64) {
+         float x0 = sm[d], x1 = sm[d + 64];
+-        apply_rope128_pair(x0, x1, pa + t, d);
++        apply_rope128_pair(x0, x1, pa + t + rdelta, d);
+         ptr[d]      = f32_to_bf16(x0);
+         ptr[d + 64] = f32_to_bf16(x1);
+     }
+@@ -703,6 +707,7 @@ __global__ void k_df_qk_norm_rope_batch(__nv_bfloat16* __restrict__ q_buf,
+     const int b  = blockIdx.z; // 0..B-1
+     const int d  = threadIdx.x;
+     const int pa = meta->pos_start[b];
++    const int rdelta = meta->rope_delta[b];
+     const bool is_k = (h >= kDfQHeads);
+     __nv_bfloat16* ptr = is_k
+         ? (k_buf + (((size_t)b * blk + t) * kDfKVHeads + (h - kDfQHeads)) * 128)
+@@ -724,7 +729,7 @@ __global__ void k_df_qk_norm_rope_batch(__nv_bfloat16* __restrict__ q_buf,
+     __syncthreads();
+     if (d < 64) {
+         float x0 = sm[d], x1 = sm[d + 64];
+-        apply_rope128_pair(x0, x1, pa + t, d);
++        apply_rope128_pair(x0, x1, pa + t + rdelta, d);
+         ptr[d]      = f32_to_bf16(x0);
+         ptr[d + 64] = f32_to_bf16(x1);
+     }
+@@ -1055,7 +1060,9 @@ void dflash2_materialize_ctx_kv(cublasHandle_t cublas,
+                                 __nv_bfloat16* fp8_scratch,
+                                 int pos_start,
+                                 int n_tok,
+-                                cudaStream_t stream) {
++                                cudaStream_t stream,
++                                int rope_delta,
++                                const int32_t* d_mrope_pos) {
+     if (!df.loaded || n_tok <= 0) return;
+ 
+     // Project concatenated target hidden states [n_tok, 10240] -> [n_tok, 2048] + hidden_norm (plain RMSNorm)
+@@ -1072,7 +1079,7 @@ void dflash2_materialize_ctx_kv(cublasHandle_t cublas,
+             ws.ctx_k, ws.ctx_v, dl.k_norm,
+             ring.k_ring + (size_t)l * layer_stride,
+             ring.v_ring + (size_t)l * layer_stride,
+-            pos_start);
++            pos_start, rope_delta, d_mrope_pos);
+     }
+     ring.ctx_len = pos_start + n_tok;
+ }
+@@ -1088,13 +1095,15 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
+                                       const int* h_bidx,
+                                       const int* h_pos_starts,
+                                       const int* h_n_toks,
+-                                      cudaStream_t stream) {
++                                      cudaStream_t stream,
++                                      const int* h_rope_deltas) {
+     if (!df.loaded || B <= 0) return;
+     if (B == 1) {
+         dflash2_materialize_ctx_kv(
+             cublas, df, *rings[0], ws,
+             aux_concat_base + (size_t)h_bidx[0] * verify_blk * kDfNumTaps * kHidden,
+-            fp8_scratch, h_pos_starts[0], h_n_toks[0], stream);
++            fp8_scratch, h_pos_starts[0], h_n_toks[0], stream,
++            h_rope_deltas ? h_rope_deltas[0] : 0, nullptr);
+         return;
+     }
+ 
+@@ -1135,7 +1144,7 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
+                 dl.k_norm,
+                 rings[i]->k_ring + (size_t)l * layer_stride,
+                 rings[i]->v_ring + (size_t)l * layer_stride,
+-                h_pos_starts[i]);
++                h_pos_starts[i], h_rope_deltas ? h_rope_deltas[i] : 0, nullptr);
+         }
+     }
+     for (int i = 0; i < B; ++i) {
+diff --git a/src/kernels/dflash2.cuh b/src/kernels/dflash2.cuh
+index bfd4430..cf57126 100644
+--- a/src/kernels/dflash2.cuh
++++ b/src/kernels/dflash2.cuh
+@@ -46,7 +46,9 @@ void dflash2_materialize_ctx_kv(cublasHandle_t cublas,
+                                 __nv_bfloat16* fp8_scratch,
+                                 int pos_start,
+                                 int n_tok,
+-                                cudaStream_t stream);
++                                cudaStream_t stream,
++                                int rope_delta = 0,
++                                const int32_t* d_mrope_pos = nullptr);
+ 
+ // Batched ctx KV materialization across B active slots (shares df.fc 42 MiB & 5x k/v_proj ONCE across B slots!).
+ // verify_blk: row stride (in tokens) between slots inside aux_concat_base (4, 6, or 8).
+@@ -61,7 +63,8 @@ void dflash2_materialize_ctx_kv_batch(cublasHandle_t cublas,
+                                       const int* h_bidx,                    // [B] slot index inside aux_concat [0..3]
+                                       const int* h_pos_starts,              // [B]
+                                       const int* h_n_toks,                  // [B]
+-                                      cudaStream_t stream);
++                                      cudaStream_t stream,
++                                      const int* h_rope_deltas = nullptr);
+ 
+ // Run 5-layer DFlash2 forward + Target lm_head Top-16 + Rank-256 CandidateSelector walk
+ // to draft 7 tokens [draft_out[0..6]] given anchor_token at position pos_anchor!
+diff --git a/src/kernels/moe_nvfp4.cu b/src/kernels/moe_nvfp4.cu
+index cb817b8..45630be 100644
+--- a/src/kernels/moe_nvfp4.cu
++++ b/src/kernels/moe_nvfp4.cu
+@@ -2864,6 +2864,36 @@ __global__ void k_silu_mul_bf16(__nv_bfloat16* __restrict__ g,
+ // Deterministic Zero-Atomic Gather over 8 sorted FP32 expert outputs + Shared Expert Combine!
+ // Split 4 CTAs/token (dim3(4, T), 64 threads = 512 dims/CTA -> 32 CTAs @ T=8 saturates all 14 SMs!)
+ // Matches k_moe_nvfp4_down_m1_8w_v8 exact ((0+1+2+3)+(4+5+6+7)) tree order -> 100% bit-exact T=1/8/32/63!
++__global__ void k_moe_combine_atomic_f32_shared(const float* __restrict__ out_f32,
++                                                const __nv_bfloat16* __restrict__ sh_out,
++                                                const float* __restrict__ sh_gate_raw,
++                                                __nv_bfloat16* __restrict__ out,
++                                                int T) {
++    const int t = blockIdx.y;
++    if (t >= T) return;
++    const int tx = blockIdx.x * 64 + threadIdx.x;
++    const float4* pf = reinterpret_cast<const float4*>(out_f32 + (size_t)t * kHidden);
++    float4 r0 = pf[tx * 2 + 0], r1 = pf[tx * 2 + 1];
++    if (sh_out && sh_gate_raw) {
++        const float sg = sigmoid_f32(__ldg(sh_gate_raw + t));
++        const uint4 sv = __ldg(reinterpret_cast<const uint4*>(sh_out + (size_t)t * kHidden) + tx);
++        const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
++        float2 s0 = __bfloat1622float2(sp[0]), s1 = __bfloat1622float2(sp[1]);
++        float2 s2 = __bfloat1622float2(sp[2]), s3 = __bfloat1622float2(sp[3]);
++        r0.x = fmaf(sg, s0.x, r0.x); r0.y = fmaf(sg, s0.y, r0.y);
++        r0.z = fmaf(sg, s1.x, r0.z); r0.w = fmaf(sg, s1.y, r0.w);
++        r1.x = fmaf(sg, s2.x, r1.x); r1.y = fmaf(sg, s2.y, r1.y);
++        r1.z = fmaf(sg, s3.x, r1.z); r1.w = fmaf(sg, s3.y, r1.w);
++    }
++    uint4 ov;
++    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
++    op[0] = __floats2bfloat162_rn(r0.x, r0.y);
++    op[1] = __floats2bfloat162_rn(r0.z, r0.w);
++    op[2] = __floats2bfloat162_rn(r1.x, r1.y);
++    op[3] = __floats2bfloat162_rn(r1.z, r1.w);
++    reinterpret_cast<uint4*>(out + (size_t)t * kHidden)[tx] = ov;
++}
++
+ __global__ void k_moe_gather_combine_f32_shared(const float* __restrict__ out_sorted_f32,   // [T*8, 2048]
+                                                 const int32_t* __restrict__ pair_to_sorted, // [T, 8]
+                                                 const __nv_bfloat16* __restrict__ sh_out,   // [T, 2048] or nullptr
+@@ -3078,7 +3108,7 @@ void moe_forward(cublasHandle_t cublas,
+     //    guard T > 64 && !capturing so B=1..8 x blk=1..8 (T <= 64) stays 100% static-CUDA-Graph safe!
+     cudaStreamCaptureStatus cs_cap = cudaStreamCaptureStatusNone;
+     const bool capturing = (cudaStreamIsCapturing(stream, &cs_cap) == cudaSuccess && cs_cap != cudaStreamCaptureStatusNone);
+-    if (T > 64 && !capturing && shared_big_ws != nullptr && ws.h_meta_pinned != nullptr) {
++    if (T > 64 && !capturing && shared_big_ws != nullptr && ws.h_meta_pinned != nullptr && lt_nvfp4_supported()) {
+         // Blackwell 5th-Gen tcgen05 Native NVFP4 (336 TFLOPS) + overlapped Shared Expert + zero-atomic combine!
+         run_moe_prefill_tcgen05_nvfp4(cublas, w, ws, x_in, fp8_scratch, true, out, shared_big_ws, T, stream);
+         return;
+@@ -3125,16 +3155,20 @@ void moe_forward(cublasHandle_t cublas,
+         double dummy_gu = 0, dummy_dn = 0;
+         launch_moe_nosmem_gu_dn(w, ws, inter_f16, T, max_act, stream, false, nullptr, nullptr, dummy_gu, dummy_dn);
+     } else {
++        CUDA_CHECK(cudaMemsetAsync(ws.out_f32, 0, (size_t)T * kHidden * sizeof(float), stream));
+         dim3 g_gu(kMoeFF / 64, max_act);
+         dim3 g_dn(kHidden / 64, max_act);
+         k_moe_nvfp4_gate_up_mma<4><<<g_gu, 128, 0, stream>>>(
+             w.gate_up_codes, w.gate_up_scales,
+             w.gate_s2, w.up_s2, x_in, ws.active_exp, ws.num_active,
+             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.inter);
+-        k_moe_nvfp4_down_mma<4, true><<<g_dn, 128, 0, stream>>>(
++        k_moe_nvfp4_down_mma<4, false><<<g_dn, 128, 0, stream>>>(
+             w.down_codes, w.down_scales, w.down_s2, ws.inter,
+             ws.active_exp, ws.num_active, ws.exp_cnt, ws.exp_off,
+             ws.sorted_tok, ws.sorted_w, ws.out_f32);
++        k_moe_combine_atomic_f32_shared<<<dim3(4, T), 64, 0, stream>>>(
++            ws.out_f32, ws.sh_down, ws.sh_gate_s, out, T);
++        return;
+     }
+ 
+     k_moe_gather_combine_f32_shared<<<dim3(4, T), 64, 0, stream>>>(
+diff --git a/src/kernels/qsa.cu b/src/kernels/qsa.cu
+index c33f9b0..41bdad8 100644
+--- a/src/kernels/qsa.cu
++++ b/src/kernels/qsa.cu
+@@ -9,6 +9,12 @@ namespace pico {
+ namespace {
+ 
+ // 25% partial NeoX RoPE helper (rotary_dim=64 -> pairs (d, d+32) for d=0..31, theta=1e7)
++__device__ __forceinline__ int pick_mrope_pos(const int32_t* __restrict__ mrope_pos3, int t, int d) {
++    const int mod3 = d % 3;
++    const int g = (mod3 == 1 && d < 33) ? 1 : ((mod3 == 2 && d < 30) ? 2 : 0);
++    return __ldg(mrope_pos3 + t * 3 + g);
++}
++
+ __device__ __forceinline__ void apply_rope64_pair(float& x0, float& x1, int pos, int d) {
+     float freq = powf(kRopeTheta, -(float)(2 * d) / (float)kQsaRopeDim);
+     float ang  = (float)pos * freq;
+@@ -27,8 +33,12 @@ __global__ void k_qsa_q_norm_rope(__nv_bfloat16* __restrict__ q_gate,
+                                   const __nv_bfloat16* __restrict__ w_qnorm,
+                                   const float* __restrict__ q_row_scale, // nullptr if already scaled
+                                   int pos_start,
+-                                  const int32_t* __restrict__ d_pos_start = nullptr) {
++                                  const int32_t* __restrict__ d_pos_start = nullptr,
++                                  int rope_delta = 0,
++                                  const int32_t* __restrict__ d_rope_delta = nullptr,
++                                  const int32_t* __restrict__ d_mrope_pos = nullptr) {
+     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
++    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+     const int t = blockIdx.x;
+     const int h = blockIdx.y;
+     const int d = threadIdx.x;
+@@ -59,7 +69,8 @@ __global__ void k_qsa_q_norm_rope(__nv_bfloat16* __restrict__ q_gate,
+     if (d < 32) {
+         float x0 = sm_q[d];
+         float x1 = sm_q[d + 32];
+-        apply_rope64_pair(x0, x1, pos0 + t, d);
++        const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t, d) : (pos0 + t + rdelta);
++        apply_rope64_pair(x0, x1, rpos, d);
+         q[d]      = f32_to_bf16(x0);
+         q[d + 32] = f32_to_bf16(x1);
+     } else if (d >= 64) {
+@@ -75,8 +86,12 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
+                                          const __nv_bfloat16* __restrict__ w_knorm,
+                                          QsaLayerCache cache,
+                                          int pos_start,
+-                                         const int32_t* __restrict__ d_pos_start = nullptr) {
++                                         const int32_t* __restrict__ d_pos_start = nullptr,
++                                         int rope_delta = 0,
++                                         const int32_t* __restrict__ d_rope_delta = nullptr,
++                                         const int32_t* __restrict__ d_mrope_pos = nullptr) {
+     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
++    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+     const int t = blockIdx.x;
+     const int h = blockIdx.y;
+     const int d = threadIdx.x;
+@@ -107,7 +122,8 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
+     if (d < 32) {
+         float x0 = sm_k[d];
+         float x1 = sm_k[d + 32];
+-        apply_rope64_pair(x0, x1, pos, d);
++        const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t, d) : (pos + rdelta);
++        apply_rope64_pair(x0, x1, rpos, d);
+         sm_k[d]      = x0;
+         sm_k[d + 32] = x1;
+     }
+@@ -150,8 +166,12 @@ __global__ void k_qsa_kv_norm_rope_store(const __nv_bfloat16* __restrict__ k_in,
+ __global__ void k_qsa_idx_q_norm_rope(__nv_bfloat16* __restrict__ iqk,
+                                       const __nv_bfloat16* __restrict__ w_qnorm,
+                                       int pos_start,
+-                                      const int32_t* __restrict__ d_pos_start = nullptr) {
++                                      const int32_t* __restrict__ d_pos_start = nullptr,
++                                      int rope_delta = 0,
++                                      const int32_t* __restrict__ d_rope_delta = nullptr,
++                                      const int32_t* __restrict__ d_mrope_pos = nullptr) {
+     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
++    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+     const int t = blockIdx.x;
+     const int h = blockIdx.y;
+     const int d = threadIdx.x;
+@@ -176,7 +196,8 @@ __global__ void k_qsa_idx_q_norm_rope(__nv_bfloat16* __restrict__ iqk,
+     if (d < 32) {
+         float x0 = sm[d];
+         float x1 = sm[d + 32];
+-        apply_rope64_pair(x0, x1, pos0 + t, d);
++        const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t, d) : (pos0 + t + rdelta);
++        apply_rope64_pair(x0, x1, rpos, d);
+         q[d]      = f32_to_bf16(x0);
+         q[d + 32] = f32_to_bf16(x1);
+     } else if (d >= 64) {
+@@ -190,8 +211,12 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
+                                      int pos_start,
+                                      int T,
+                                      bool is_verify,
+-                                     const int32_t* __restrict__ d_pos_start = nullptr) {
++                                     const int32_t* __restrict__ d_pos_start = nullptr,
++                                     int rope_delta = 0,
++                                     const int32_t* __restrict__ d_rope_delta = nullptr,
++                                     const int32_t* __restrict__ d_mrope_pos = nullptr) {
+     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
++    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+     const int d = threadIdx.x;
+     __shared__ float sm_tail[4][128];
+     __shared__ float sm_mean[128];
+@@ -236,7 +261,9 @@ __global__ void k_qsa_idx_k_compress(const __nv_bfloat16* __restrict__ iqk,
+             if (d < 32) {
+                 float x0 = sm_mean[d];
+                 float x1 = sm_mean[d + 32];
+-                apply_rope64_pair(x0, x1, g_pos, d);
++                const int t_first = (t >= 3) ? (t - 3) : 0;
++                const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t_first, d) : (g_pos + rdelta);
++                apply_rope64_pair(x0, x1, rpos, d);
+                 dst[d]      = f32_to_bf16(x0);
+                 dst[d + 32] = f32_to_bf16(x1);
+             } else if (d >= 64) {
+@@ -268,8 +295,12 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
+                                         int pos_start,
+                                         int T,
+                                         bool is_verify,
+-                                        const int32_t* __restrict__ d_pos_start) {
++                                        const int32_t* __restrict__ d_pos_start,
++                                        int rope_delta = 0,
++                                        const int32_t* __restrict__ d_rope_delta = nullptr,
++                                        const int32_t* __restrict__ d_mrope_pos = nullptr) {
+     const int pos0 = d_pos_start ? *d_pos_start : pos_start;
++    const int rdelta = d_rope_delta ? *d_rope_delta : rope_delta;
+     const int bid  = blockIdx.x;
+     const int d    = threadIdx.x; // 0..255
+     const int lane = d & 31, wid = d >> 5;
+@@ -315,7 +346,9 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
+                 __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+                 if (d < 32) {
+                     float x0 = sm_mean[d], x1 = sm_mean[d + 32];
+-                    apply_rope64_pair(x0, x1, g_pos, d);
++                    const int t_first = (t >= 3) ? (t - 3) : 0;
++                    const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t_first, d) : (g_pos + rdelta);
++                    apply_rope64_pair(x0, x1, rpos, d);
+                     dst[d]      = f32_to_bf16(x0);
+                     dst[d + 32] = f32_to_bf16(x1);
+                 } else if (d >= 64 && d < 128) {
+@@ -357,7 +390,8 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
+         __syncthreads();
+         if (d < 32) {
+             float x0 = sm_q[d], x1 = sm_q[d + 32];
+-            apply_rope64_pair(x0, x1, pos0 + t, d);
++            const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t, d) : (pos0 + t + rdelta);
++            apply_rope64_pair(x0, x1, rpos, d);
+             q[d]      = f32_to_bf16(x0);
+             q[d + 32] = f32_to_bf16(x1);
+         } else if (d >= 64) {
+@@ -390,7 +424,8 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
+         __syncthreads();
+         if (d < 32) {
+             float x0 = sm_k[d], x1 = sm_k[d + 32];
+-            apply_rope64_pair(x0, x1, pos, d);
++            const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t, d) : (pos + rdelta);
++            apply_rope64_pair(x0, x1, rpos, d);
+             sm_k[d] = x0; sm_k[d + 32] = x1;
+         }
+         __syncthreads();
+@@ -446,7 +481,8 @@ __global__ void k_qsa_prep_fused_smallt(__nv_bfloat16* __restrict__ q_gate,
+     __syncthreads();
+     if (d < 32) {
+         float x0 = sm[d], x1 = sm[d + 32];
+-        apply_rope64_pair(x0, x1, pos0 + t, d);
++        const int rpos = d_mrope_pos ? pick_mrope_pos(d_mrope_pos, t, d) : (pos0 + t + rdelta);
++        apply_rope64_pair(x0, x1, rpos, d);
+         q[d]      = f32_to_bf16(x0);
+         q[d + 32] = f32_to_bf16(x1);
+     } else if (d >= 64 && d < 128) {
+@@ -6413,6 +6449,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
+     const int d    = threadIdx.x;
+     const int lane = d & 31, wid = d >> 5;
+     const int pos0 = meta->pos_start[b];
++    const int rdelta = meta->rope_delta[b];
+     const QsaLayerCache cache = meta->qsa_cache[qi][b];
+ 
+     __nv_bfloat16* qg_b  = q_gate + (size_t)b * blk * kQsaQGateDim;
+@@ -6456,7 +6493,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
+                 __nv_bfloat16* dst = cache.idx_k_comp + (size_t)g * 128;
+                 if (d < 32) {
+                     float x0 = sm_mean[d], x1 = sm_mean[d + 32];
+-                    apply_rope64_pair(x0, x1, g_pos, d);
++                    apply_rope64_pair(x0, x1, g_pos + rdelta, d);
+                     dst[d] = f32_to_bf16(x0); dst[d + 32] = f32_to_bf16(x1);
+                 } else if (d >= 64 && d < 128) {
+                     dst[d] = f32_to_bf16(sm_mean[d]);
+@@ -6492,7 +6529,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
+         __syncthreads();
+         if (d < 32) {
+             float x0 = sm_q[d], x1 = sm_q[d + 32];
+-            apply_rope64_pair(x0, x1, pos0 + t, d);
++            apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
+             q[d] = f32_to_bf16(x0); q[d + 32] = f32_to_bf16(x1);
+         } else if (d >= 64) {
+             q[d] = f32_to_bf16(normed);
+@@ -6520,7 +6557,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
+         __syncthreads();
+         if (d < 32) {
+             float x0 = sm_k[d], x1 = sm_k[d + 32];
+-            apply_rope64_pair(x0, x1, pos, d);
++            apply_rope64_pair(x0, x1, pos + rdelta, d);
+             sm_k[d] = x0; sm_k[d + 32] = x1;
+         }
+         __syncthreads();
+@@ -6573,7 +6610,7 @@ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* __restrict__ q_gate
+     __syncthreads();
+     if (d < 32) {
+         float x0 = sm[d], x1 = sm[d + 32];
+-        apply_rope64_pair(x0, x1, pos0 + t, d);
++        apply_rope64_pair(x0, x1, pos0 + t + rdelta, d);
+         q[d] = f32_to_bf16(x0); q[d + 32] = f32_to_bf16(x1);
+     } else if (d >= 64 && d < 128) {
+         q[d] = f32_to_bf16(normed);
+@@ -7341,7 +7378,10 @@ void qsa_forward(cublasHandle_t cublas,
+                  int T,
+                  bool is_verify,
+                  cudaStream_t stream,
+-                 const int32_t* d_pos_start) {
++                 const int32_t* d_pos_start,
++                 int rope_delta,
++                 const int32_t* d_rope_delta,
++                 const int32_t* d_mrope_pos) {
+     if (T <= 0) return;
+ 
+     // 1) Projections: 4-way exact-14-SM-wave fusion (T<=32 FP8) OR shared FP8 input quant (T>=64 prefill)!
+@@ -7366,22 +7406,23 @@ void qsa_forward(cublasHandle_t cublas,
+     }
+ 
+     // 2+3) Q/KV/idx_Q norm+RoPE+KV store + idx_K compress (fused into 1 launch for T <= 8!)
+-    if (T <= 8 && !q_need_sc) {
++    if (T <= 8 && !q_need_sc && !d_mrope_pos) {
+         k_qsa_prep_fused_smallt<<<T * (kQsaQHeads + kQsaKVHeads + kIdxQHeads) + 1, 256, 0, stream>>>(
+             scratch_qgate, scratch_k, scratch_v, scratch_iqk,
+             w.q_norm, w.k_norm, w.idx_q_norm, w.idx_k_norm,
+-            cache, pos_start, T, is_verify, d_pos_start);
++            cache, pos_start, T, is_verify, d_pos_start, rope_delta, d_rope_delta, d_mrope_pos);
+     } else {
+         dim3 gq(T, kQsaQHeads), gkv(T, kQsaKVHeads);
+         k_qsa_q_norm_rope<<<gq, 256, 0, stream>>>(
+-            scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pos_start, d_pos_start);
++            scratch_qgate, w.q_norm, q_need_sc ? w.q_proj.row_scale : nullptr, pos_start, d_pos_start, rope_delta, d_rope_delta, d_mrope_pos);
+         k_qsa_kv_norm_rope_store<<<gkv, 256, 0, stream>>>(
+-            scratch_k, scratch_v, w.k_norm, cache, pos_start, d_pos_start);
++            scratch_k, scratch_v, w.k_norm, cache, pos_start, d_pos_start, rope_delta, d_rope_delta, d_mrope_pos);
+ 
+         dim3 giq(T, kIdxQHeads);
+-        k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(scratch_iqk, w.idx_q_norm, pos_start, d_pos_start);
++        k_qsa_idx_q_norm_rope<<<giq, 128, 0, stream>>>(
++            scratch_iqk, w.idx_q_norm, pos_start, d_pos_start, rope_delta, d_rope_delta, d_mrope_pos);
+         k_qsa_idx_k_compress<<<1, 128, 0, stream>>>(
+-            scratch_iqk, w.idx_k_norm, cache, pos_start, T, is_verify, d_pos_start);
++            scratch_iqk, w.idx_k_norm, cache, pos_start, T, is_verify, d_pos_start, rope_delta, d_rope_delta, d_mrope_pos);
+     }
+ 
+     // 4) Indexer Top-512 block selection (static Split-G for T<=8; cuBLAS BF16+SMEM for Prefill!)
+diff --git a/src/kernels/qsa.cuh b/src/kernels/qsa.cuh
+index 0c17540..22204ec 100644
+--- a/src/kernels/qsa.cuh
++++ b/src/kernels/qsa.cuh
+@@ -29,7 +29,10 @@ void qsa_forward(cublasHandle_t cublas,
+                  int T,
+                  bool is_verify,
+                  cudaStream_t stream,
+-                 const int32_t* d_pos_start = nullptr);
++                 const int32_t* d_pos_start = nullptr,
++                 int rope_delta = 0,
++                 const int32_t* d_rope_delta = nullptr,
++                 const int32_t* d_mrope_pos = nullptr);
+ 
+ void qsa_forward_batch(cublasHandle_t cublas,
+                        const QsaWeights& w,
+diff --git a/src/main.cu b/src/main.cu
+index 21b016d..e37a28d 100644
+--- a/src/main.cu
++++ b/src/main.cu
+@@ -119,6 +119,10 @@ struct QueuedReq {
+     std::string req_id;
+     pico::SamplingParams sp;
+     std::vector<int32_t> prompt_ids;
++    int32_t rope_delta = 0;
++    std::vector<uint16_t> img_embeds_bf16;
++    std::vector<int32_t>  img_embed_map;
++    std::vector<int32_t>  mrope_pos;
+ };
+ 
+ struct PendingClient {
+@@ -249,12 +253,15 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
+                                     c.in_buf.reserve(c.breq_body_off + c.breq_need_bytes);
+                                 }
+                             }
+-                        } else if (line.rfind("REQ ", 0) == 0) {
+-                            std::istringstream iss(line.substr(4));
++                        } else if (line.rfind("REQ ", 0) == 0 || line.rfind("MMREQ ", 0) == 0) {
++                            const bool is_mm = (line.rfind("MMREQ ", 0) == 0);
++                            std::istringstream iss(line.substr(is_mm ? 6 : 4));
+                             QueuedReq qr;
+-                            std::string stop_csv, prompt_csv;
+-                            if (!(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
+-                                      >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv >> prompt_csv)) {
++                            std::string stop_csv, prompt_csv, mm_path;
++                            bool hdr_ok = bool(iss >> qr.req_id >> qr.sp.max_tokens >> qr.sp.temperature
++                                                    >> qr.sp.top_p >> qr.sp.top_k >> qr.sp.seed >> stop_csv >> prompt_csv);
++                            if (hdr_ok && is_mm) hdr_ok = bool(iss >> mm_path);
++                            if (!hdr_ok) {
+                                 write_all_fd(c.fd, "ERR bad_request\n");
+                                 ::close(c.fd);
+                                 c.fd = -1;
+@@ -274,9 +281,50 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
+                                     ::close(c.fd);
+                                     c.fd = -1;
+                                 } else {
+-                                    qr.fd = c.fd;
+-                                    c.fd = -1; // ownership transferred to queue
+-                                    queue.push_back(std::move(qr));
++                                    bool mm_ok = true;
++                                    if (is_mm) {
++                                        std::ifstream mf(mm_path, std::ios::binary);
++                                        if (!mf) {
++                                            mm_ok = false;
++                                        } else {
++                                            int32_t hdr[3] = {};
++                                            mf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
++                                            int32_t mdelta = hdr[0];
++                                            uint32_t mlen = static_cast<uint32_t>(hdr[1]);
++                                            uint32_t nimg = static_cast<uint32_t>(hdr[2]);
++                                            if (!mf || mlen != qr.prompt_ids.size()) {
++                                                mm_ok = false;
++                                            } else {
++                                                qr.rope_delta = mdelta;
++                                                qr.mrope_pos.resize((size_t)mlen * 3);
++                                                mf.read(reinterpret_cast<char*>(qr.mrope_pos.data()), qr.mrope_pos.size() * sizeof(int32_t));
++                                                qr.img_embeds_bf16.resize((size_t)nimg * pico::kHidden);
++                                                if (nimg > 0) {
++                                                    mf.read(reinterpret_cast<char*>(qr.img_embeds_bf16.data()), qr.img_embeds_bf16.size() * sizeof(uint16_t));
++                                                }
++                                                if (!mf) mm_ok = false;
++                                                if (mm_ok && nimg > 0) {
++                                                    qr.img_embed_map.assign(mlen, -1);
++                                                    uint32_t cur_img = 0;
++                                                    for (size_t k = 0; k < mlen; ++k) {
++                                                        if (qr.prompt_ids[k] == pico::kImagePadTokenId && cur_img < nimg) {
++                                                            qr.img_embed_map[k] = static_cast<int32_t>(cur_img++);
++                                                        }
++                                                    }
++                                                }
++                                            }
++                                        }
++                                        ::unlink(mm_path.c_str());
++                                    }
++                                    if (!mm_ok) {
++                                        write_all_fd(c.fd, "ERR bad_mm_payload\n");
++                                        ::close(c.fd);
++                                        c.fd = -1;
++                                    } else {
++                                        qr.fd = c.fd;
++                                        c.fd = -1;
++                                        queue.push_back(std::move(qr));
++                                    }
+                                 }
+                             }
+                         } else {
+@@ -383,7 +431,8 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
+         while (!queue.empty() && (int)running.size() < eng.config().max_slots) {
+             QueuedReq qr = std::move(queue.front());
+             queue.pop_front();
+-            int sid = eng.alloc_slot_for_prompt(qr.prompt_ids);
++            const bool allow_pc = qr.img_embeds_bf16.empty();
++            int sid = eng.alloc_slot_for_prompt(qr.prompt_ids, allow_pc);
+             if (sid < 0) {
+                 queue.push_front(std::move(qr));
+                 break;
+@@ -393,6 +442,10 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
+             job->fd = qr.fd;
+             job->req_id = std::move(qr.req_id);
+             job->sess.prompt_ids = std::move(qr.prompt_ids);
++            job->sess.rope_delta = qr.rope_delta;
++            job->sess.img_embeds_bf16 = std::move(qr.img_embeds_bf16);
++            job->sess.img_embed_map = std::move(qr.img_embed_map);
++            job->sess.mrope_pos = std::move(qr.mrope_pos);
+             job->sess.params = std::move(qr.sp);
+             RunningJob* raw_job = job.get();
+             job->sess.on_token = [raw_job](int32_t tok) -> bool {
+@@ -404,7 +457,7 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
+                 }
+                 return true;
+             };
+-            eng.start_session(job->sess, sid, /*allow_prefix_cache=*/true);
++            eng.start_session(job->sess, sid, /*allow_prefix_cache=*/allow_pc);
+             running.push_back(std::move(job));
+         }
+ 

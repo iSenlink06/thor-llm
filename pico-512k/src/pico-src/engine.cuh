@@ -1,0 +1,396 @@
+#pragma once
+// pico-thor-qwen4 Inference Engine: continuous batching (up to 8 slots, up to 262K ctx),
+// direct HF safetensors, exact GDN/QSA/PLE/HC4/NVFP4 MoE, and overlapped DFlash2 speculation!
+
+#include "common.cuh"
+#include "weights.cuh"
+#include "kernels/dense.cuh"
+#include "kernels/hc4.cuh"
+#include "kernels/ple.cuh"
+#include "kernels/gdn.cuh"
+#include "kernels/qsa.cuh"
+#include "kernels/moe_nvfp4.cuh"
+#include "kernels/dflash2.cuh"
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace pico {
+
+struct EngineConfig {
+    std::string target_dir;
+    std::string dflash2_dir;            // empty to disable DFlash2
+    std::string lora_dir;               // optional abliteration LoRA dir/file
+    DenseDType dense_dtype = DenseDType::BF16;
+    KvDType    kv_dtype    = KvDType::FP8;
+    int        max_slots   = 4;
+    int        max_context = 262144;
+    bool       enable_dflash = true;
+};
+
+struct SamplingParams {
+    float temperature = 0.0f;           // 0.0 = exact greedy
+    float top_p       = 0.95f;
+    int   top_k       = 20;
+    int   max_tokens  = 512;
+    uint64_t seed     = 42;
+    float presence_penalty   = 0.0f;    // OpenAI standard (completion tokens)
+    float frequency_penalty  = 0.0f;    // OpenAI standard (completion tokens)
+    float repetition_penalty = 1.0f;    // HF/vLLM standard (>1.0 discourages prompt+completion repeats)
+    std::vector<int32_t> stop_token_ids = {kImEndTokenId, kEosTokenId};
+
+    bool has_penalties() const {
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+    }
+};
+
+struct GenerateStats {
+    int prompt_tokens = 0;
+    int cached_tokens = 0;
+    int completion_tokens = 0;
+    int verify_steps = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    std::string finish_reason = "length"; // "stop" | "length" | "cancelled" | "error"
+};
+
+constexpr int kSlotTipCkpts    = 2; // Full state + DFlash2 KV ring (71.6 MiB each)
+constexpr int kSlotAnchorCkpts = 4; // Full state without DFlash2 ring (61.6 MiB each)
+constexpr int kSlotTotalCkpts  = kSlotTipCkpts + kSlotAnchorCkpts;
+
+struct PrefixCheckpoint {
+    int      pos = 0;             // 0 = invalid/empty
+    int32_t  rope_delta = 0;
+    int32_t  prev_tokens[2] = {kEosTokenId, kEosTokenId};
+    bool     has_df_ring = false; // true for Tip slots (allocated with df_k_ring/df_v_ring)
+    bool     df_ring_populated = false;
+    int      df_valid_from = 0;   // earliest valid position in df_ring when df_ring_populated
+    uint64_t lru_seq = 0;
+
+    GpuBuf gdn_S;        // [30, 32, 128, 128] FP32 = 60 MiB
+    GpuBuf gdn_conv;     // [30, 3, 8192] BF16      = 1.41 MiB
+    GpuBuf ple_conv;     // [9, 8192] BF16          = 144 KiB
+    GpuBuf qsa_idx_tail; // [10, 4, 128] BF16       = 10 KiB
+    GpuBuf df_k_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
+    GpuBuf df_v_ring;    // [5, kDfRingCap, 2, 128] BF16 (only allocated if has_df_ring)
+};
+
+struct SlotState {
+    int  slot_id = 0;
+    bool in_use = false;
+    int  seq_len = 0;
+    int32_t rope_delta = 0;
+    int32_t pending_token = -1;
+    int32_t prev_tokens[2] = {kEosTokenId, kEosTokenId}; // last 2 committed tokens for PLE n-gram
+
+    // GPU persistent state for this slot
+    GpuBuf gdn_S;           // [30, 32, 128, 128] FP32 = 60 MiB
+    GpuBuf gdn_conv;        // [30, 3, 8192] BF16 = 1.41 MiB
+    GpuBuf ple_conv;        // [9, 8192] BF16 = 144 KiB
+    GpuBuf qsa_kv_pool;     // 10 QSA layers KV + Indexer compressed K + tails
+    QsaLayerCache qsa_cache[kQsaLayers];
+
+    GpuBuf df_k_ring;       // [5, kDfRingCap, 2, 128] BF16 = 5.04 MiB
+    GpuBuf df_v_ring;       // [5, kDfRingCap, 2, 128] BF16 = 5.04 MiB
+    DFlash2KvRing df_ring;
+    GpuBuf df_cand;         // [kDfDrafts * kDfSelTopK] I32 = 448 B (persistent GPU draft cands)
+    GpuBuf df_qrows;        // [kDfDrafts * kDfSelTopK] FP32 = 448 B (persistent GPU draft q_rows)
+    GpuBuf pen_ids;         // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token IDs)
+    GpuBuf pen_freqs;       // [kMaxPenaltyToks] I32 = 16 KiB (per-slot GPU penalty token freqs)
+
+    // In-slot bit-exact prefix cache metadata & GPU checkpoints
+    std::vector<int32_t> cached_tokens;
+    uint64_t             last_used_seq = 0;
+    PrefixCheckpoint     ckpts[kSlotTotalCkpts];
+
+    void reset(cudaStream_t st);
+    void clear_prefix_cache();
+};
+
+class Engine {
+public:
+    Engine() = default;
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    bool init(const EngineConfig& cfg, std::string& err);
+
+    // Run a single complete generation on slot `slot_id` (0..max_slots-1), streaming tokens via callback.
+    // Callback returns false to abort early (e.g. client disconnect).
+    GenerateStats generate_one(int slot_id,
+                               const std::vector<int32_t>& prompt_ids,
+                               const SamplingParams& params,
+                               const std::function<bool(int32_t)>& on_token);
+
+    // Run a batch of up to max_slots concurrent requests using true batched continuous scheduling!
+    struct BatchReq {
+        std::vector<int32_t> prompt_ids;
+        SamplingParams params;
+        std::function<bool(int32_t)> on_token;
+        GenerateStats stats;
+    };
+    void run_concurrent_batch(std::vector<BatchReq>& reqs);
+
+    // Non-blocking Continuous Batching Session API (used by both run_concurrent_batch & Unix daemon!)
+    struct ActiveSession {
+        int slot_id = -1;
+        std::vector<int32_t> prompt_ids;
+        int32_t rope_delta = 0;
+        std::vector<uint16_t> img_embeds_bf16;
+        std::vector<int32_t>  img_embed_map;
+        std::vector<int32_t>  mrope_pos;
+        int prefill_off = 0;
+        SamplingParams params;
+        uint64_t rng = 42;
+        std::function<bool(int32_t)> on_token;
+        GenerateStats stats;
+        std::chrono::steady_clock::time_point t_pf0{};
+        std::chrono::steady_clock::time_point t_dec0{};
+
+        enum class Phase { PREFILL, DECODE, DONE } phase = Phase::PREFILL;
+
+        // Per-session DFlash2 draft state
+        bool    has_draft  = false;
+        int     draft_len  = 0;     // drafted token count in h_draft (0, 3, 5, or 7)
+        float   ema_al     = 3.5f;  // EMA accepted+bonus tokens/step (adaptive causal blk)
+        int     blk1_steps = 0;     // consecutive pure blk=1 steps (for periodic blk=4 probe)
+        int32_t h_draft[kDfDrafts] = {};
+        int32_t h_cand[kDfDrafts * kDfSelTopK] = {};
+        float   h_qrows[kDfDrafts * kDfSelTopK] = {};
+
+        // Background PLE prefetch for solo long prefill
+        std::thread ple_th;
+        int  ple_buf = 0;
+        int  ple_chunk_len = 0;
+        bool ple_ready = false;
+
+        // Per-session penalty token tracking (zero overhead when !params.has_penalties())
+        std::unordered_map<int32_t, int32_t> pen_freq_map;
+        std::vector<int32_t> h_pen_ids;
+        std::vector<int32_t> h_pen_freqs;
+        bool pen_dirty = false;
+
+        void init_penalties() {
+            pen_freq_map.clear();
+            h_pen_ids.clear();
+            h_pen_freqs.clear();
+            pen_dirty = false;
+            if (params.repetition_penalty != 1.0f && !prompt_ids.empty()) {
+                const int L = (int)prompt_ids.size();
+                const int start = std::max(0, L - 2048);
+                for (int i = start; i < L; ++i) {
+                    int32_t t = prompt_ids[i];
+                    if (t >= 0 && t < kVocab && (int)pen_freq_map.size() < kMaxPenaltyToks) {
+                        pen_freq_map.emplace(t, -1); // -1 = seen in prompt only (triggers rep_pen, not pres/freq)
+                    }
+                }
+                pen_dirty = !pen_freq_map.empty();
+            }
+        }
+        void record_pen_token(int32_t tok) {
+            if (!params.has_penalties() || tok < 0 || tok >= kVocab) return;
+            auto it = pen_freq_map.find(tok);
+            if (it != pen_freq_map.end()) {
+                it->second = (it->second < 0) ? 1 : (it->second + 1);
+            } else if ((int)pen_freq_map.size() < kMaxPenaltyToks) {
+                pen_freq_map.emplace(tok, 1);
+            }
+            pen_dirty = true;
+        }
+
+        ActiveSession() = default;
+        ~ActiveSession() { if (ple_th.joinable()) ple_th.join(); }
+        ActiveSession(const ActiveSession&) = delete;
+        ActiveSession& operator=(const ActiveSession&) = delete;
+    };
+
+    int  alloc_slot();
+    int  alloc_slot_for_prompt(const std::vector<int32_t>& prompt_ids, bool allow_prefix_cache = true);
+    void free_slot(int slot_id);
+    void clear_all_prefix_caches();
+    void start_session(ActiveSession& s, int slot_id, bool allow_prefix_cache = true);
+    void cancel_session(ActiveSession& s);
+    void step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool other_decoding);
+    void step_decode_batch(std::vector<ActiveSession*>& dec_sessions);
+    void flush_pending_commits();
+
+    // Built-in Thor sm_110a GPU kernel, prefix-cache & parity self-tests!
+    bool run_kernel_selftests();
+    bool run_prefix_cache_selftest();
+    void run_profile(int prefill_len);
+
+    void set_dflash_enabled(bool en) { cfg_.enable_dflash = en; }
+    const EngineConfig& config() const { return cfg_; }
+    const ModelWeights& weights() const { return weights_; }
+
+private:
+    // Forward a contiguous span of tokens [0..T-1] for `slot` at `pos_start`.
+    // If preloaded_ple_host != nullptr: uses pre-fetched PLE BF16 embeddings directly (0ms disk stall!).
+    void forward_target(SlotState& slot,
+                        const int32_t* h_tokens,
+                        int T,
+                        int pos_start,
+                        bool update_state,
+                        bool capture_aux,
+                        bool compute_logits,
+                        bool logits_last_only,
+                        const uint16_t* preloaded_ple_host = nullptr,
+                        const uint16_t* chunk_img_embeds = nullptr,
+                        const int32_t* chunk_img_map = nullptr,
+                        int n_chunk_img_embeds = 0,
+                        const int32_t* chunk_mrope_pos = nullptr);
+
+    // Batched multi-slot target forward for B concurrent slots (blk=8 verify or blk=1 decode)!
+    void forward_target_batch(int B,
+                              const int* slot_ids,
+                              const int* pos_starts,
+                              const int32_t* h_tokens_flat,
+                              int blk,
+                              bool update_state,
+                              bool capture_aux,
+                              bool run_argmax);
+
+    // Pure GPU forward body (assumes ws_token_ids_ & ws_ple_emb_ already uploaded);
+    // used directly inside static CUDA Graph capture for DECODE_T1 and VERIFY_T8!
+    void forward_target_gpu_body(SlotState& slot,
+                                 int T,
+                                 int pos_start,
+                                 bool update_state,
+                                 bool capture_aux,
+                                 bool compute_logits,
+                                 bool logits_last_only,
+                                 const int32_t* d_pos_start,
+                                 bool run_argmax);
+
+    // Static-CUDA-Graph split batched target & DFlash2 & commit helpers (B = 1..4, any slot permutation!)
+    void fill_batch_meta_pointers(BatchStepMeta& m, int B, const int* slot_ids) const;
+    void forward_target_batch_l0_body(int B, int blk, bool update_state);
+    void forward_target_batch_l1_39_body(int B, int blk, bool update_state, bool capture_aux, bool all_greedy);
+    void launch_target_batch_graph(int B, const int* slot_ids, const int32_t* h_tokens_flat,
+                                   int blk, bool update_state, bool all_greedy);
+    void launch_df2_draft_batch_graph(int B, int blk);
+    void commit_verify_states_batch_meta(int B, const int* slot_ids, const int* pos_starts,
+                                         const int* n_commits, int verify_blk, cudaStream_t stream);
+
+    void launch_verify8_graph(int slot_id, const int32_t* verify_ids, int pos_verify, bool greedy);
+    void launch_decode1_graph(int slot_id, int32_t tok, int pos, bool greedy);
+    void launch_df2_draft_graph(int slot_id, int32_t anchor, int pos_anchor,
+                                bool greedy, float temperature, const float h_uniforms[kDfDrafts]);
+
+    void commit_verify_states(SlotState& slot, int pos_start, int n_commit, cudaStream_t stream, int batch_idx = 0);
+
+    int  find_best_checkpoint(const SlotState& slot, const std::vector<int32_t>& prompt_ids) const;
+    int  slot_max_ckpt_pos(const SlotState& slot) const;
+    void save_checkpoint(SlotState& slot, int ckpt_idx, int pos, bool save_df_ring, int df_valid_from);
+    void restore_checkpoint(SlotState& slot, int ckpt_idx, bool restore_df_ring);
+    void clone_checkpoint_from_slot(SlotState& dst, const SlotState& src, int ckpt_idx, bool restore_df_ring);
+    int  pick_tip_ckpt_slot(const SlotState& slot) const;
+    int  pick_anchor_ckpt_slot(const SlotState& slot, int new_pos) const;
+
+    int32_t sample_one_from_logits(float* d_logits_row, const SamplingParams& p, uint64_t& rng_state,
+                                   ActiveSession* sess = nullptr);
+    void sync_session_penalties(ActiveSession& s, int batch_lane);
+    void clear_batch_penalties(int B);
+
+    EngineConfig cfg_;
+    ModelWeights weights_;
+    int          slot_tip_ckpts_    = kSlotTipCkpts;
+    int          slot_anchor_ckpts_ = kSlotAnchorCkpts;
+    int          slot_total_ckpts_  = kSlotTotalCkpts;
+    uint64_t     cache_lru_clock_ = 1;
+
+    cublasHandle_t cublas_main_ = nullptr;
+    cudaStream_t   stream_main_ = nullptr;
+    cudaStream_t   stream_commit_ = nullptr;
+    cudaEvent_t    ev_commit_done_ = nullptr;
+    cudaEvent_t    ev_ple_h2d_ = nullptr;
+    bool           ple_h2d_pending_ = false;
+    bool           commit_pending_ = false;
+
+    std::vector<SlotState> slots_;
+
+    // Static CUDA Graphs per slot (legacy solo [slot][greedy])
+    cudaGraphExec_t graph_verify8_[kMaxSlots][2]   = {};
+    cudaGraphExec_t graph_decode1_[kMaxSlots][2]   = {};
+    cudaGraphExec_t graph_df2_draft_[kMaxSlots][2] = {};
+    GpuBuf          d_step_meta_;
+    StepMeta*       h_step_meta_ = nullptr;
+
+    // Unified Split Static CUDA Graphs for B = 1..kMaxSlots across ANY slot permutation!
+    // blk_idx: 0->blk=1, 1->blk=4, 2->blk=6, 3->blk=8; draft_idx: 0->blk=4, 1->blk=6, 2->blk=8
+    cudaGraphExec_t graph_fwd_l0_[kMaxSlots][4][2]        = {}; // [B-1][blk_idx][update_state]
+    cudaGraphExec_t graph_fwd_l1_39_[kMaxSlots][4][2][2]  = {}; // [B-1][blk_idx][update_state][all_greedy]
+    cudaGraphExec_t graph_df2_batch_[kMaxSlots][3]        = {}; // [B-1][draft_idx]
+    cudaGraphExec_t graph_commit_batch_[kMaxSlots][3]     = {}; // [B-1][draft_idx]
+    GpuBuf          d_batch_meta_;       // stream_main_ metadata (verify / decode1 / draft)
+    BatchStepMeta*  h_batch_meta_ = nullptr;
+    GpuBuf          d_commit_meta_;      // stream_commit_ metadata (zero cross-stream race!)
+    BatchStepMeta*  h_commit_meta_ = nullptr;
+    GpuBuf          ws_verify_res_;      // [kMaxSlots] VerifyResult
+    VerifyResult*   h_verify_res_ = nullptr;
+
+    // Shared execution scratchpads (sized for kMaxChunk = 2048)
+    GpuBuf ws_hyper_;           // [2048, 8192] BF16
+    GpuBuf ws_hc_xn_;           // [2048, 8192] BF16
+    GpuBuf ws_hc_down_;         // [2048, 256]  BF16
+    GpuBuf ws_hc_up_;           // [2048, 8192] BF16
+    GpuBuf ws_mixed_;           // [2048, 2048] BF16
+    GpuBuf ws_block_out_;       // [2048, 2048] BF16
+    GpuBuf ws_inject_w_;        // [2048, 4]    FP32
+    GpuBuf ws_ple_emb_;         // [2048, 2048] BF16
+    GpuBuf ws_ple_key_;         // [2048, 8192] BF16
+    GpuBuf ws_ple_val_;         // [2048, 2048] BF16
+    GpuBuf ws_ple_gated_;       // [2048, 8192] BF16
+    GpuBuf ws_ple_gnorm_;       // [2048, 8192] BF16
+    GpuBuf ws_gdn_qkv_raw_;     // [2048, 8192] BF16
+    GpuBuf ws_gdn_qkv_act_;     // [2048, 8192] BF16
+    GpuBuf ws_gdn_z_;           // [2048, 4096] BF16
+    GpuBuf ws_gdn_a_;           // [2048, 32]   FP32
+    GpuBuf ws_gdn_b_;           // [2048, 32]   FP32
+    GpuBuf ws_gdn_outv_;        // [2048, 4096] BF16
+    GpuBuf ws_qsa_qgate_;       // [2048, 8192] BF16
+    GpuBuf ws_qsa_k_;           // [2048, 512]  BF16
+    GpuBuf ws_qsa_v_;           // [2048, 512]  BF16
+    GpuBuf ws_qsa_iqk_;         // [2048, 640]  BF16
+    GpuBuf ws_qsa_attn_;        // [2048, 4096] BF16
+    GpuBuf ws_shared_big_;      // 128 MiB shared between GDN Chunk-64 WY & QSA cuBLAS Indexer!
+    GpuBuf ws_qsa_topk_;        // [2048, 512]  I32
+    GpuBuf ws_qsa_split_o_;     // [8 * 16 * 8 * 256] FP32
+    GpuBuf ws_qsa_split_ml_;    // [8 * 16 * 8 * 2]   FP32
+    GpuBuf ws_moe_slab_;        // MoeWorkspace
+    MoeWorkspace moe_ws_;
+    GpuBuf ws_fp8_dequant_;     // 40 MiB for FP8 prefill dequant
+    GpuBuf ws_aux_concat_;      // [2048, 10240] BF16
+    GpuBuf ws_logits_f32_;      // [8, 248320] FP32
+    GpuBuf ws_token_ids_;       // [2048] I32
+    GpuBuf ws_img_embeds_;      // [kMaxChunk, kHidden] BF16
+    GpuBuf ws_img_idx_map_;     // [kMaxChunk] I32
+    GpuBuf ws_mrope_pos_;       // [kMaxChunk, 3] I32
+    GpuBuf ws_argmax_out_;      // [8] I32
+
+    // Verify traces for 30 GDN layers per slot (for B = 1..kMaxSlots concurrent verify)
+    GpuBuf ws_gdn_traces_;
+    GdnVerifyTrace gdn_traces_[kMaxSlots][kGdnLayers];
+
+    // DFlash2 workspace (sized for kMaxSlots concurrent draft!)
+    GpuBuf ws_df2_slab_;
+    DFlash2Workspace df2_ws_;
+
+    // Per-slot double-buffered pinned host staging buffers for collision-free concurrent async PLE prefetch!
+    uint16_t* h_ple_pinned_[kMaxSlots][2] = {};      // max_slots * 2 * [4096, 2048] BF16 (<= 128 MiB)
+    uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
+    int32_t*  h_ids_pinned_ = nullptr;               // [4096] I32
+    uint16_t* h_img_embeds_pinned_ = nullptr;
+    int32_t*  h_img_idx_pinned_ = nullptr;
+    int32_t*  h_mrope_pinned_ = nullptr;
+    float*    h_logits_one_ = nullptr;               // [248320] FP32 = 1 MiB
+    float*    h_uni_pinned_ = nullptr;               // [kMaxSlots * 7] FP32
+};
+
+} // namespace pico
