@@ -1,14 +1,13 @@
 # thor-pico-qwen4-mm — pico-qwen4 生产部署线（NVIDIA DRIVE Thor, 纯 CUDA C++）
 
-> 📌 **本仓为 pico-qwen4 生产部署线（现役，持续更新）。** 当前发布线 = `pico-512k` 分支的
+> 📌 **本仓为 pico-qwen 生产部署线（现役，持续更新）。** 当前发布线 = `pico-512k` 分支的
 > v0.10.0-512k 完整包（二进制 + 源码 tar + 部署文档 + 基准报告 + Web UI）。
 > Qwen4-35B-A3B 早期生产部署线（llama.cpp / vLLM / TensorRT 评测）已完结，记录在 `main` 分支与
 > [thor-cu13](https://github.com/iSenlink06/thor-cu13)（TensorRT Edge-LLM 评测线 + cu13 底座，独立仓），
 > 历史数据与方法论仍有参考价值。
 >
-> **2026-12-15 增量**：`pico-512k/v0.10.0-512k/` 新增上游 v0.10.0 + 512K 补丁完整包（二进制 + 源码 tar + 部署文档 + 基准报告）。
 > **2026-12-16 增量**：`max_tokens` 默认值 `4096 → 32768` 重编译——模型为 MoE（激活 ~3B），思考模式 `effort=high`（思考预算 16384）下旧默认 4096 会被思考阶段耗尽、盖掉输出上限，故加大默认值；仅改默认值，其余逻辑不动。新二进制 sha256 `ff333f82…`。
-
+> **2026-12-15 增量**：`pico-512k/v0.10.0-512k/` 新增上游 v0.10.0 + 512K 补丁完整包（二进制 + 源码 tar + 部署文档 + 基准报告）。
 ---
 
 > **一句话**：NVIDIA DRIVE Thor（sm_110a）上 **Qwen4-35B-A3B-NVFP4 + FP8 DFlash2 + 原生视觉**的**生产级部署仓**。
