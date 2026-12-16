@@ -1,0 +1,25 @@
+/workspace/cu135u1/cu135u1-base/toolchain/x86_64-nvcc135u1/bin/nvcc -ccbin aarch64-linux-gnu-g++ --cudart=shared -I/workspace/cu135u1/cu135u1-base/include -O3 -std=c++20 -gencode arch=compute_110a,code=sm_110a --use_fast_math -lineinfo -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare" -Xptxas -v -Isrc -c src/http/pico_engine_runner.cu -o build/http/pico_engine_runner.o
+/workspace/cu135u1/cu135u1-base/toolchain/x86_64-nvcc135u1/bin/nvcc -ccbin aarch64-linux-gnu-g++ --cudart=shared -I/workspace/cu135u1/cu135u1-base/include -O3 -std=c++20 -gencode arch=compute_110a,code=sm_110a --use_fast_math -lineinfo -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare" -Xptxas -v -Isrc -c src/main.cu -o build/main.o
+aarch64-linux-gnu-g++ -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -fopenmp -Isrc -c src/http/tokenizer.cpp -o build/http/tokenizer.o
+aarch64-linux-gnu-g++ -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -fopenmp -Isrc -c src/http/qwen4_chat.cpp -o build/http/qwen4_chat.o
+aarch64-linux-gnu-g++ -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -fopenmp -Isrc -c src/http/vision_prep.cpp -o build/http/vision_prep.o
+aarch64-linux-gnu-g++ -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -fopenmp -Isrc -c src/http/metrics_store.cpp -o build/http/metrics_store.o
+aarch64-linux-gnu-g++ -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -fopenmp -Isrc -c src/http/http_server.cpp -o build/http/http_server.o
+In file included from src/http/vision_prep.cpp:5:
+src/http/../../third_party/stb_image.h: In function ‘stbi_info_res stbi__info2_main(stbi__context*)’:
+src/http/../../third_party/stb_image.h:1154:28: warning: statement has no effect [-Wunused-value]
+ 1154 |    #define stbi__err(x,y)  0
+      |                            ^
+src/http/../../third_party/stb_image.h:7434:4: note: in expansion of macro ‘stbi__err’
+ 7434 |    stbi__err("unknown image type", "Image not of any known type, or corrupt");
+      |    ^~~~~~~~~
+src/http/../../third_party/stb_image.h: In function ‘stbi_info_res stbi_info2(const char*)’:
+src/http/../../third_party/stb_image.h:1154:28: warning: statement has no effect [-Wunused-value]
+ 1154 |    #define stbi__err(x,y)  0
+      |                            ^
+src/http/../../third_party/stb_image.h:7475:7: note: in expansion of macro ‘stbi__err’
+ 7475 |       stbi__err("can't fopen", "Unable to open file");
+      |       ^~~~~~~~~
+ptxas info    : 0 bytes gmem
+ptxas info    : 0 bytes gmem
+/workspace/cu135u1/cu135u1-base/toolchain/x86_64-nvcc135u1/bin/nvcc -ccbin aarch64-linux-gnu-g++ --cudart=shared -I/workspace/cu135u1/cu135u1-base/include -gencode arch=compute_110a,code=sm_110a build/weights.o build/kernels/dense.o build/kernels/hc4.o build/kernels/ple.o build/kernels/gdn.o build/kernels/qsa.o build/kernels/moe_nvfp4.o build/kernels/dflash2.o build/kernels/vision.o build/kv_l2_cache.o build/engine.o build/http/pico_engine_runner.o build/main.o build/safetensors.o build/http/tokenizer.o build/http/qwen4_chat.o build/http/vision_prep.o build/http/metrics_store.o build/http/http_server.o -o build/pico-qwen4 -L/workspace/cu135u1/cu135u1-base/runtime/aarch64 -L/workspace/cu135u1/cu135u1-base/compat/aarch64 -Xlinker --allow-shlib-undefined -Xlinker --disable-new-dtags -Xlinker '-rpath,$ORIGIN/../cuda13/cublas/lib:$ORIGIN/../cuda13/compat:$ORIGIN/../cuda13/rt/lib' -lcublas -lcublasLt -lcuda -lcudart -lpthread -lgomp

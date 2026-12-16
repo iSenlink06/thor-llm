@@ -6,7 +6,8 @@
 > 现役生产部署与后续演进见 **[thor-cu13](https://github.com/iSenlink06/thor-cu13)**。
 > 本仓内容（部署档案、历史线记录、License）保持原样可供查阅与下载。
 >
-> **2026-12-15 增量**：`pico-512k/v0.10.0-512k/` 新增上游 v0.10.0 + 512K 补丁完整包（二进制 + 源码 tar + 部署文档 + 基准报告），sha256 `1bfb656d…`。
+> **2026-12-15 增量**：`pico-512k/v0.10.0-512k/` 新增上游 v0.10.0 + 512K 补丁完整包（二进制 + 源码 tar + 部署文档 + 基准报告）。
+> **2026-12-16 增量**：`max_tokens` 默认值 `4096 → 32768` 重编译——模型为 MoE（激活 ~3B），思考模式 `effort=high`（思考预算 16384）下旧默认 4096 会被思考阶段耗尽、盖掉输出上限，故加大默认值；仅改默认值，其余逻辑不动。新二进制 sha256 `ff333f82…`。
 
 ---
 
@@ -21,8 +22,8 @@
 
 | 你想要 | 去哪 |
 |---|---|
-| **下载预构建引擎 + Web UI + 部署脚本** | **[Release `v0.10.0-512k-cu1351-thor`](https://github.com/iSenlink06/thor-llm/releases/tag/v0.10.0-512k-cu1351-thor)**（`pico-v0100-512k-cu1351-engine-web-scripts.tar.gz`，内含 `bin/pico-qwen4.512k` sha256 `1bfb656d…`，上游 v0.10.0 + 512K qsa.cu 3 行补丁 + DFlash2-Agent 草稿器） |
-| 看 v0.10.0-512k 部署与基准 | [`pico-512k/v0.10.0-512k/`](pico-512k/v0.10.0-512k/)（DEPLOY.md + BENCHMARKS_AND_L2_PIN_ANALYSIS.md + 512K 补丁 diff + 完整源码 tar） |
+| **下载预构建引擎 + Web UI + 部署脚本** | **[Release `v0.10.0-512k-cu1351-thor`](https://github.com/iSenlink06/thor-llm/releases/tag/v0.10.0-512k-cu1351-thor)**（`pico-v0100-512k-cu1351-engine-web-scripts.tar.gz`，内含 `bin/pico-qwen4.512k` sha256 `ff333f82…`（`max_tokens=32768` 重编译版），上游 v0.10.0 + 512K qsa.cu 3 行补丁 + DFlash2-Agent 草稿器） |
+| 看 v0.10.0-512k 部署与基准 | [`pico-512k/v0.10.0-512k/`](pico-512k/v0.10.0-512k/)（DEPLOY.md + BENCHMARKS_AND_L2_PIN_ANALYSIS.md + 512K 补丁 diff + 完整源码 tar + `max_tokens=32768` 重编译记录） |
 | 看 v0.9.0-512k 部署怎么装的（组件/环境变量/踩坑） | [`DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md`](DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md)（含 512K 内核补丁 3 行 diff 与 `PICO_HC4_L2_PIN=0` 根因） |
 | 看现役实测速度 | [现役实测数据](#现役实测数据2026-12-15-上线验收) |
 | 查哪些东西不随仓发布、去哪取 | [`NOT-REDISTRIBUTED.md`](NOT-REDISTRIBUTED.md) |
@@ -31,11 +32,11 @@
 
 ---
 
-## 现役形态（v0.10.0-512k + CUDA 13.5.1 + DFlash2-Agent，2026-12-15）
+## 现役形态（v0.10.0-512k + CUDA 13.5.1 + DFlash2-Agent，2026-12-16 重编译版）
 
 | 维度 | 现役配置 |
 |---|---|
-| 引擎 | `pico-qwen4 v0.10.0-512k` 单原生 C++20 二进制（HTTP/SSE + 内置 Web 测速/基准 UI，零 Python；sha256 `1bfb656d…`） |
+| 引擎 | `pico-qwen4 v0.10.0-512k` 单原生 C++20 二进制（HTTP/SSE + 内置 Web 测速/基准 UI，零 Python；sha256 `ff333f82…`，`max_tokens` 默认 `32768`） |
 | 视觉 | 引擎内置 27L BF16 ViT（`ldd` 零 nvinfer / TensorRT） |
 | 投机 | **DFlash2-Agent**（`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`，754 MB，零额外 VRAM）+ P1 5 档动态词表 + P2 后缀自动机 + P3 动态树宽 |
 | CUDA 底座 | CUDA 13.5.1 自包含 bundle：cudart 13.5.76 / cuBLAS(Lt) 13.11 / compat 620.81 |
@@ -60,12 +61,14 @@
 > 口径说明：对照基线为 v0.9.0-512k（12-15 上线验收）；误用默认参数（`PICO_HC4_L2_PIN=5`）Prefill 会腰斩 ~58–59%——生产必设 `0`。
 > 完整 A/B 基准与 L2_PIN 根因分析见 [`pico-512k/v0.10.0-512k/docs/BENCHMARKS_AND_L2_PIN_ANALYSIS.md`](pico-512k/v0.10.0-512k/docs/BENCHMARKS_AND_L2_PIN_ANALYSIS.md)。
 
+**`max_tokens=32768` 重编译（2026-12-16）**：模型为 MoE（激活 ~3B），为输出质量思考模式设 `effort=high`（思考预算 16384）；旧默认 `max_tokens=4096` 会被思考阶段耗尽、盖掉输出上限（正文/工具调用被截断），故默认值加大到 `32768`。**仅改默认值，其余逻辑不动**。验收：三端点不传 `max_tokens` 时 slot 均为 `32768`；长生成跑满 `comp=32768`（`136.5 tok/s`）；`/api/bench` `329.5 tok/s`（TTFT 100.1 ms）无解码回归；`test_antiloop` 38/38、`test_spec_tree` 3/3 重验通过。详见 [`docs/2026-12-16_pico_v0100_512k_默认max_tokens调整32768重编译记录.md`](pico-512k/v0.10.0-512k/docs/2026-12-16_pico_v0100_512k_默认max_tokens调整32768重编译记录.md)。
+
 ### 快速开始（v0.10.0-512k 线）
 
 ```bash
 # 1) 取包（本仓子目录或 Release 资产）
 cd pico-512k/v0.10.0-512k
-sha256sum -c SHA256SUMS.txt   # 41 件全过
+sha256sum -c SHA256SUMS.txt   # 44 件全过
 
 # 2) CUDA 13 运行库（自包含；或走上游 setup 脚本按 sha256 自取）
 bash scripts/setup_cuda13_thor.sh        # 支持 --offline-dir 离线安装
@@ -159,15 +162,15 @@ curl -s localhost:8080/health   # {"status":"ok","model":"qwen4-35b"}
 ├── patches/                  # pico-v090-512k-qsa.patch（512K 内核补丁）+ 历史线 patch
 ├── scripts/                  # thor05-qwen4-35b-v090-cu1351.service + 启动/验收脚本
 ├── v0.10.0-512k/             # ★ v0.10.0-512k 完整包（二进制+源码tar+部署文档+基准+Web UI）
-│   ├── bin/pico-qwen4.512k   #   预构建 sm_110a 二进制（sha256 1bfb656d…）
-│   ├── source/               #   完整补丁源码 tar.gz
-│   ├── docs/                 #   BENCHMARKS_AND_L2_PIN_ANALYSIS.md + build log + 上游文档
+│   ├── bin/pico-qwen4.512k   #   预构建 sm_110a 二进制（sha256 ff333f82…，max_tokens=32768 重编译版）
+│   ├── source/               #   完整补丁源码 tar.gz（含 32768 重编译改动）
+│   ├── docs/                 #   BENCHMARKS_AND_L2_PIN_ANALYSIS.md + build log（初版+32768重编译）+ 上游文档 + 升级记录
 │   ├── scripts/              #   serve/ensure_hugepages/prestart/install_service/setup_cuda13/thor_bench
 │   ├── units/                #   systemd service 模板（已脱敏）
 │   ├── web/                  #   内置 Web UI + Pi Agent 基准面板
-│   ├── DEPLOY.md             #   部署指南（组件/参数/红线/验收）
+│   ├── DEPLOY.md             #   部署指南（组件/参数/红线/验收，含 max_tokens=32768 说明）
 │   ├── PROVENANCE.md         #   上游溯源 + 512K 补丁 diff + SHA256 台账
-│   └── SHA256SUMS.txt        #   41 件全量校验
+│   └── SHA256SUMS.txt        #   44 件全量校验
 ├── DEPLOY-RECORD-PICO-V090-512K-CU1351-20261215.md  # v0.9.0-512k 部署档案
 ├── DEPLOY-RECORD-PICO-V060-CU135U1-20261210.md      # 历史线部署档案（v0.6.0 + CU13.5U1）
 ├── DEPLOY-RECORD-PICO-MM-V021-20261207.md           # 历史线部署档案（v0.2.1 三进程）

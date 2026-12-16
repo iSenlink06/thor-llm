@@ -4,9 +4,10 @@
 
 | Artifact | Details | Checksum / Size |
 | :--- | :--- | :--- |
-| `bin/pico-qwen4.512k` | Built from `tu95/pico-thor-qwen4` `v0.10.0` + 3-line 512K `qsa.cu` patch via CUDA 13.5u1 cross-toolchain targeting `sm_110a` (DRIVE Thor) | `29,921,560` bytes<br>SHA256: `1bfb656dcc0b96d4cd614ec88f79c0eb68721a3626546fcebb4e1a0f71cb1cd9` |
-| `source/pico-v0.10.0-512k-src.tar.gz` | Complete patched `v0.10.0-512k` source tree (`src/`, `tests/`, `scripts/`, `web/`, `Makefile`; excludes `.o` and binaries) | See `pico-v0.10.0-512k-src.tar.gz.sha256` |
-| `docs/build-v0100-512k.log` | Sanitized cross-compilation build log | See `SHA256SUMS.txt` |
+| `bin/pico-qwen4.512k` | Built from `tu95/pico-thor-qwen4` `v0.10.0` + 3-line 512K `qsa.cu` patch via CUDA 13.5u1 cross-toolchain targeting `sm_110a` (DRIVE Thor). **2026-12-16 rebuild**: default `max_tokens` raised `4096 → 32768` (MoE ~3B active params + `effort=high` thinking budget 16384 can exhaust a 4096 output budget; only default-value changes, all other logic untouched) | `29,921,560` bytes<br>SHA256: `ff333f82dc55ac7a21ea0f6c0252db3465d63d2310f0eda277eda4efb8377980` |
+| `source/pico-v0.10.0-512k-src.tar.gz` | Complete patched `v0.10.0-512k` source tree (`src/`, `tests/`, `scripts/`, `web/`, `Makefile`; excludes `.o` and binaries), **includes the `max_tokens=32768` rebuild changes** | See `pico-v0.10.0-512k-src.tar.gz.sha256` |
+| `docs/build-v0100-512k.log` | Sanitized cross-compilation build log (initial `4096` build) | See `SHA256SUMS.txt` |
+| `docs/build-v0100-512k-maxtok32768.log` | Sanitized incremental rebuild log (`max_tokens=32768`, 2026-12-16) | See `SHA256SUMS.txt` |
 
 ## 2. 512K Patch Summary (`src/kernels/qsa.cu`)
 
@@ -18,9 +19,10 @@ Upstream `v0.10.0` enforces a `65536`-group (`256K`) cap in `src/kernels/qsa.cu`
 
 ## 3. Verification Matrix
 
-- **Host unit tests**: `test_spec_tree` `3/3 PASS`, `test_antiloop` `38/38 PASS`
+- **Host unit tests**: `test_spec_tree` `3/3 PASS`, `test_antiloop` `38/38 PASS` (re-verified on the `32768` rebuild)
 - **Target device self-tests**: `--test-kernels` `79/79 PASS`, `--test-parity` `100% BIT-EXACT (3/3)` (verified both without LoRA and with 26-layer rank-2 LoRA)
 - **500K needle-in-a-haystack (`500,574 tok`)**: Exact target hit (`6,351.4 tok/s`, `TTFT=78.813s`)
+- **`max_tokens=32768` acceptance (2026-12-16)**: with no client-supplied `max_tokens`, all three endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`) show slot `max_tokens: 32768`; long generation runs to the full `comp=32768` (`136.5 tok/s` under default `effort=high`, `temperature=0.3`); `/api/bench` (4K code, 1 slot, T=0) `329.5 tok/s`, `TTFT 100.1 ms` — no decode regression
 
 ## 4. Reference Model Checksums (Not Included in Bundle)
 

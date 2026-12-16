@@ -37,8 +37,10 @@ PICO_PORT=8080
 1. **`PICO_HC4_L2_PIN=0` MUST be explicitly set**:
    - Upstream `v0.10.0` (`src/kernels/hc4.cu:7524`) defaults to `PICO_HC4_L2_PIN=5` (18 MiB L2 persistence window).
    - On DRIVE OS kernel `6.1.119-rt45-prod-rt-tegra`, `pin=5` drops cold prefill throughput by **~58–59%** (`8.1K–8.8K tok/s` down to `3.4K–3.6K tok/s`).
-2. **Client `max_tokens` under `effort=high`**:
-   - `http_server.cpp` defaults `max_tokens` to `4096`, while `effort=high` uses a thinking budget up to `16384`. Clients/benchmarks should explicitly pass `max_tokens=32768` (or a sufficiently large budget) to avoid truncating final output during reasoning.
+2. **`max_tokens` default is now `32768` (rebuilt binary, 2026-12-16)**:
+   - Rationale: the model is a MoE with ~3B active parameters; for output quality the engine runs thinking mode at `effort=high` (thinking budget up to `16384`). With the old default `max_tokens=4096`, the thinking phase alone could exhaust the output budget, leaving no room for the final answer or tool calls. The default was therefore raised to `32768` so reasoning and answer coexist.
+   - Changed in source: `src/http/engine_bridge.hpp:26` (`GenRequest::max_tokens = 32768`) and the three HTTP endpoints in `src/http/http_server.cpp` (`/v1/chat/completions` L754, `/v1/messages` L1390, `/v1/responses` L1869).
+   - The first `v0.10.0` build (default `4096`) is archived internally; the public binary is the `32768` rebuild (SHA256 `ff333f82…`). Clients that pass `max_tokens` explicitly are unaffected.
 3. **Tokenizer Integrity**:
    - Ensure `tiktoken.model`, `tokenizer.json`, and `tokenizer_config.json` in `PICO_MODEL_DIR` are real files (not dangling symlinks from prior installs).
 
