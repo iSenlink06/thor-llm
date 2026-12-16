@@ -1,4 +1,4 @@
-# thor-pico-qwen4-mm — pico-qwen4 生产部署线（NVIDIA DRIVE Thor, 纯 CUDA C++）
+# thor-pico-qwen4 生产部署线（NVIDIA DRIVE Thor, 纯 CUDA C++）
 
 > 📌 **本仓为 pico-qwen 生产部署线（现役，持续更新）。** 当前发布线 = `pico-512k` 分支的
 > v0.10.0-512k 完整包（二进制 + 源码 tar + 部署文档 + 基准报告 + Web UI）。
