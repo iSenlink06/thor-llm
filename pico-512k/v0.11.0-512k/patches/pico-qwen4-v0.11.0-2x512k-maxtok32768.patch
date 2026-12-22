@@ -1,0 +1,72 @@
+diff -ruN '--exclude=.git' a/src/http/engine_bridge.hpp b/src/http/engine_bridge.hpp
+--- a/src/http/engine_bridge.hpp	2026-12-22 12:56:27.503486771 +0800
++++ b/src/http/engine_bridge.hpp	2026-12-22 12:58:57.533329982 +0800
+@@ -23,7 +23,7 @@
+     std::vector<int32_t> prompt_ids;
+     std::vector<ProcessedImage> images;
+ 
+-    int32_t max_tokens = 4096;
++    int32_t max_tokens = 32768;
+     float temperature = 0.0f;
+     float top_p = 0.95f;
+     int32_t top_k = 20;
+diff -ruN '--exclude=.git' a/src/http/http_server.cpp b/src/http/http_server.cpp
+--- a/src/http/http_server.cpp	2026-12-22 12:56:27.504700379 +0800
++++ b/src/http/http_server.cpp	2026-12-22 12:58:57.534432444 +0800
+@@ -752,7 +752,7 @@
+ 
+     GenRequest gr = build_gen_request(self, body, "openai", "/v1/chat/completions",
+                                       std::move(rp.prompt_ids), std::move(rp.images),
+-                                      4096, "max_completion_tokens", "max_tokens");
++                                      32768, "max_completion_tokens", "max_tokens");
+     const std::string cid = "chatcmpl-" + random_hex(16);
+     const int64_t created = static_cast<int64_t>(std::time(nullptr));
+     auto gen_stream = std::make_shared<GenStream>();
+@@ -1388,7 +1388,7 @@
+ 
+     GenRequest gr = build_gen_request(self, body, "anthropic", "/v1/messages",
+                                       std::move(rp.prompt_ids), std::move(rp.images),
+-                                      4096, "max_tokens", nullptr);
++                                      32768, "max_tokens", nullptr);
+     const std::string mid = "msg_" + random_hex(16);
+     auto gen_stream = std::make_shared<GenStream>();
+     tracker->on_engine_start();
+@@ -1867,7 +1867,7 @@
+ 
+     GenRequest gr = build_gen_request(self, body, "openai", "/v1/responses",
+                                       std::move(rp.prompt_ids), std::move(rp.images),
+-                                      4096, "max_output_tokens", "max_tokens");
++                                      32768, "max_output_tokens", "max_tokens");
+     const std::string resp_id = "resp_" + random_hex(16);
+     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
+     auto gen_stream = std::make_shared<GenStream>();
+diff -ruN '--exclude=.git' a/src/kernels/qsa.cu b/src/kernels/qsa.cu
+--- a/src/kernels/qsa.cu	2026-12-22 12:56:27.510487102 +0800
++++ b/src/kernels/qsa.cu	2026-12-22 12:58:57.526900185 +0800
+@@ -6367,7 +6367,7 @@
+         int v = std::atoi(e);
+         return (v >= 7) ? 7 : v;
+     }();
+-    const int idx_mode = (idx_mode_env < 0) ? ((max_groups > 2048) ? 7 : 6) : idx_mode_env;
++    const int idx_mode = (idx_mode_env < 0) ? ((max_groups > 2048 && max_groups <= 65536) ? 7 : 6) : idx_mode_env;
+ 
+     // Mode 7: Fused Blackwell sm_110a 2D TMA + tcgen05 BF16 Indexer + Packed uint32_t Filter (ZERO s_tile!)
+     //   Packed (key<<16)|g_abs fits 100% exactly for max_groups <= 65536 (full 262,144 context!).
+@@ -18845,7 +18845,7 @@
+ // ============================================================================
+ // 6. Static-CUDA-Graph-Safe 3D-Grid Batched QSA Kernels (1 launch across B slots!)
+ // ============================================================================
+-constexpr size_t kQsaIdxScoreSlotFloats = (size_t)kDfBlock * 65536ull; // 2 MiB/slot (max_ctx=262144 -> 65536 groups)
++constexpr size_t kQsaIdxScoreSlotFloats = (size_t)kDfBlock * 131072ull; // 4 MiB/slot (supports up to max_ctx=524288 -> 131072 groups)
+ constexpr size_t kQsaUnionSlotBytes     = 32768ull;                    // 32 KiB/slot (16K blocks + 4K masks + 4B cnt)
+ 
+ __global__ void k_qsa_prep_fused_smallt_batch(__nv_bfloat16* q_gate,
+@@ -19651,7 +19651,7 @@
+ //   - Path-specific newly-completed compressed indexer groups (<= 2 per node) are scored per-branch!
+ //   - Winning accepted path commit copies K/V into cache & updates idx_k_comp + idx_k_tail bit-exactly!
+ // ============================================================================
+-constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 65536ull; // 4 MiB/slot (max_ctx=262144)
++constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 131072ull; // 8 MiB/slot (supports up to max_ctx=524288 -> 131072 groups)
+ constexpr size_t kQsaTreeUnionSlotBytes  = 65536ull; // 32K blocks + 16K u16 masks + cnt + 16B tree_grp_sel
+ constexpr int    kTreeUnionHash          = 16384;    // 2x headroom for worst-case 16*512=8192 unique blocks!
+ constexpr int    kTreeUnionMask          = kTreeUnionHash - 1;
