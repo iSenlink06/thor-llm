@@ -3,7 +3,7 @@ set -euo pipefail
 # Production Concurrent Launcher for Meta Muse-Glimmer-1.5-30B-NVFP4 on A100 80GB (sm_80)
 # Engine: pico-muse v0.12.0-opt (Multi-Slot Continuous Batching + 64-tok PagedKV + 128-tok Radix + EqSpec)
 
-BASE_DIR="${MUSE_BASE_DIR:-/opt/pico-muse-v0.11.0-a100}"
+BASE_DIR="${MUSE_BASE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 BIN="${MUSE_BIN:-$BASE_DIR/build/pico-muse}"
 MODEL_DIR="${MUSE_MODEL_DIR:-/data/models/Muse-Glimmer-1.5-30B-NVFP4}"
 DFLASH_DIR="${MUSE_DFLASH_DIR:-/data/models/Muse-Glimmer-1.5-30B-NVFP4-assistant}"
